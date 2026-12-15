@@ -2,6 +2,9 @@
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
+import os
+import shutil
+import tempfile
 import json
 import re
 import sqlite3
@@ -184,8 +187,47 @@ def launcher(doc):
     return rows, lists, active, labels, disabled
 
 
-def resolve_packages(mods):
+def clone_local(source, mods, acp_name=None):
+    """Copy a complete Workshop directory. Publish only after a successful copy."""
+    def guard(path):
+        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+            raise ValueError(f"Cannot clone a linked file or directory: {path.name}")
+
+    def check_entries(directory, entries):
+        for name in entries:
+            guard(Path(directory) / name)
+        return ()
+
+    guard(source)
+    acps = [p for p in source.glob("*.acp") if p.is_file()]
+    if acp_name is not None:
+        acps = [p for p in acps if p.name == acp_name]
+    if len(acps) != 1:
+        raise ValueError("Choose exactly one root ACP file for the local folder name.")
+    stem = acps[0].stem
+    if (not stem or stem in (".", "..") or stem.endswith((" ", ".")) or
+            (hasattr(os.path, "isreserved") and os.path.isreserved(stem))):
+        raise ValueError("The ACP name cannot be used as a Windows folder name.")
+    if mods.resolve().is_relative_to(source.resolve()):
+        raise ValueError("Local mods cannot be stored inside the Workshop mod.")
+    target = mods / stem
+    if os.path.lexists(target):
+        raise FileExistsError(f"Local folder already exists. No files were changed.\n{target}")
+    mods.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".aow4mm-copy-", dir=mods) as temp:
+        staged = Path(temp) / "files"
+        shutil.copytree(source, staged, ignore=check_entries, copy_function=shutil.copy2)
+        if not (staged / acps[0].name).is_file():
+            raise ValueError("Workshop files changed during the copy. Rescan and try again.")
+        if os.path.lexists(target):
+            raise FileExistsError(f"Local folder already exists: {target}")
+        staged.rename(target)
+    return target
+
+
+def resolve_packages(mods, enabled=()):
     """Resolve field 33 against field 20, independent of Workshop display titles."""
+    enabled = set(enabled)
     providers = defaultdict(set)
     for key, mod in mods.items():
         for name in mod.get("packages", []):
@@ -196,6 +238,12 @@ def resolve_packages(mods):
             matches = providers[name.casefold()]
             if key in matches:
                 continue
+            # A Workshop package and its tracked local copy share an internal
+            # identifier. Use the enabled copy, otherwise keep the original.
+            if len(matches) > 1:
+                originals = {mods[k].get("clone_of", k) for k in matches}
+                if len(originals) == 1 and originals <= matches:
+                    matches = (matches & enabled) or originals
             if len(matches) == 1:
                 dep = next(iter(matches))
                 if dep not in deps:
@@ -209,6 +257,7 @@ class Library:
     def __init__(self, doc, game, workshop):
         self.doc, self.game, self.workshop = doc, game, workshop
         self.mods, self.thumbs, self.names, self.warnings = {}, {}, {}, []
+        self.rpk_times = {}
         try:
             rows, self.lists, self.active, self.labels, self.disabled = launcher(doc)
         except sqlite3.Error as error:
@@ -244,11 +293,14 @@ class Library:
             name = path.name.upper()
             if name in wanted:
                 self.names.setdefault(name, {})
-                if wanted[name]:
-                    try:
+                try:
+                    # One hook per pack, even if several resources are overridden.
+                    modified = int(path.stat().st_mtime)
+                    self.rpk_times[name] = max(modified, self.rpk_times.get(name, 0))
+                    if wanted[name]:
                         self.names[name].update(base_entries(path.read_bytes(), wanted[name]))
-                    except OSError as error:
-                        self.warnings.append(str(error))
+                except OSError as error:
+                    self.warnings.append(str(error))
         if not self.names and wanted:
             self.warnings.append("Could not verify RPKs against the game Content folder.")
 
@@ -269,6 +321,8 @@ class Library:
             if details.get("package"):
                 packages.append(details["package"])
             requires.extend(details.get("requires", []))
+            if info.get("partial"):
+                details["partial"] = True
             info.update(details)
             for file, ids in overrides.items():
                 hooks[file].update(ids)

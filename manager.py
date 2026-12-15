@@ -8,14 +8,16 @@ from copy import deepcopy
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 
-from library import Library
+from library import Library, clone_local, resolve_packages
 import steam
 import locations
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent  # bundled read-only application resources
+HOME = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else ROOT
 DEFAULTS = dict(dark=False, hide=False, threshold=1, cutoff=None)
 
 
@@ -232,10 +234,11 @@ class GameSession:
 
 
 class Manager:
-    def __init__(self, data=ROOT / "data", doc=None, game=None, workshop=None):
+    def __init__(self, data=HOME / "data", doc=None, game=None, workshop=None):
         data.mkdir(exist_ok=True)
         self.file = data / "playlists.json"
         self.settings_file = data / "settings.json"
+        self.clone_file = data / "clones.json"
         self.prefs = DEFAULTS | load(self.settings_file, {})
         self.cachefile = data / "steam.json"
         self.cache = load(self.cachefile, {})
@@ -288,6 +291,42 @@ class Manager:
         off = set(self.state["disabled"].get(name, []))
         return [key for key in self.state["lists"][name] if key not in off]
 
+    def clone_workshop(self, key, acp_name=None):
+        """Run on the refresh worker. The caller installs the rescanned library."""
+        mod = self.lib.mods.get(key)
+        if not key.isdecimal() or not mod or mod.get("local") or mod.get("missing"):
+            raise ValueError("Only downloaded Workshop mods can be cloned.")
+        doc, game, workshop = self.paths
+        source = Path(mod["path"])
+        if source != workshop / key or not locations.valid_documents(doc):
+            raise ValueError("Check the game and Workshop folders before cloning.")
+        records = load(self.clone_file, {})
+        target = clone_local(source, doc / "mods", acp_name)
+        library = Library(doc, game, workshop)
+        local_key = "local:" + target.name.casefold()
+        if local_key not in library.mods:
+            raise ValueError(f"Copied to {target}, but the rescan failed. Check Sources.")
+        # Preserve the source release date rather than Steam's download time.
+        # Local edits subsequently use the most recent file modification.
+        records[local_key] = dict(source=key, path=str(target), modified=library.mods[local_key]["updated"],
+                                  updated=mod["updated"] or self.cache.get("items", {}).get(key, {}).get("updated", 0))
+        save(self.clone_file, records)
+        return library, target
+
+    def resolve_clones(self):
+        records = load(self.clone_file, {})
+        for key, info in records.items():
+            local = self.lib.mods.get(key)
+            if local and local.get("local") and Path(local["path"]) == Path(info["path"]):
+                local["clone_of"] = info["source"]
+                if "file_date" not in local:
+                    local["file_date"] = local["updated"]
+                if local["file_date"] == info["modified"] and info["updated"]:
+                    local["updated"] = info["updated"]
+                    local["clone_date"] = True
+        if records:
+            resolve_packages(self.lib.mods, self.enabled())
+
     def open_folder(self, key):
         folder = self.lib.mods.get(key, {}).get("path")
         if not folder or not Path(folder).is_dir():
@@ -298,9 +337,10 @@ class Manager:
         return dict(busy=self.session.busy(), message=self.session.message, rev=self.rev)
 
     def view(self):
+        self.resolve_clones()
         missing = {key: self.lib.labels.get(key, key) for ids in self.state["lists"].values()
                    for key in ids if key not in self.lib.mods}
-        return dict(**self.state, **self.status(), mods=steam.enrich(self.lib.mods, self.cache),
+        return dict(**self.state, **self.status(), mods=steam.enrich(self.lib.mods, self.cache, self.lib.rpk_times),
                     enabled=self.enabled(),
                     missing=missing,
                     names=self.lib.names, imports=list(self.lib.lists), paths=list(map(str, self.paths)),
@@ -329,6 +369,10 @@ class Manager:
         off = off | cascade
         if adding:
             ids, off = self.enable_required(ids, off, adding, approved)
+        for key in ids:
+            original = self.lib.mods.get(key, {}).get("clone_of")
+            if original in ids and original not in off and key not in off and (key in adding or original in adding):
+                raise ValueError("Disable the other copy first. The clone and its Workshop original share a package ID.")
         self.state["lists"][current] = ids
         self.state["disabled"][current] = [key for key in ids if key in off]
         return [key for key in ids if key in cascade]
@@ -343,6 +387,7 @@ class Manager:
     def act(self, req):
         if req.get("rev") != self.rev or sha256(self.file.read_bytes()).digest() != self.digest:
             raise ValueError("Playlists changed outside this window. Restart the manager to reload them.")
+        self.resolve_clones()
         op = req["op"]
         state = self.state
         lists, current, test = state["lists"], state["current"], state["test"]

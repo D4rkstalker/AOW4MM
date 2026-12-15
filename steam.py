@@ -77,7 +77,27 @@ def refresh(ids, previous):
     return cache
 
 
-def enrich(mods, cache):
+def check_hooks(mod, rpk_times):
+    """Compare distinct game files with the installed mod to the nearest second."""
+    when = mod.get("installed") or mod.get("updated")
+    hooks = mod.get("hooks", {})
+    stale = [pack for pack in hooks if when and rpk_times.get(pack, 0) > when]
+    unknown = [pack for pack in hooks if not when or not rpk_times.get(pack)]
+    if stale:
+        label = f"{len(stale)} outdated RPK hook" + ("s" if len(stale) != 1 else "")
+        status = "stale"
+    elif unknown or mod.get("partial") or mod.get("missing"):
+        label, status = "RPK dates unknown", "unknown"
+    elif not hooks:
+        label, status = "No RPK hooks", "none"
+    elif mod.get("behind"):
+        label, status = "No outdated patches", "current"
+    else:
+        label, status = "0 outdated RPK hooks", "current"
+    mod.update(stale=stale, unknown_hooks=unknown, hook_label=label, hook_status=status)
+
+
+def enrich(mods, cache, rpk_times=None):
     patches = cache.get("patches", [])
     result = {}
     # Keep one stable sort key per uploader even when package credits differ.
@@ -93,12 +113,16 @@ def enrich(mods, cache):
         stamp = record.get("updated", 0)
         installed = mod["updated"]
         source = "Local files" if mod.get("local") else "Steam manifest / launcher"
+        if mod.get("clone_date"):
+            source = "Workshop date at cloning"
         if stamp and stamp >= installed:
             source = "Steam Workshop"
         date = max(stamp, installed)
         behind = sum(p["date"] > date for p in patches) if patches and date else None
         result[key] = dict(mod, name=record.get("title") or mod["name"],
                            uploader=uploader or creator or "Unknown", creator=creator, updated=date,
-                           source=source, behind=behind, pending=bool(installed and stamp > installed))
+                           installed=installed or stamp, source=source, behind=behind,
+                           pending=bool(installed and stamp > installed))
+        check_hooks(result[key], rpk_times or {})
     return result
 

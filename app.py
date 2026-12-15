@@ -6,9 +6,10 @@ import traceback
 
 
 def main():
-    root = Path(__file__).resolve().parent
+    frozen = getattr(sys, "frozen", False)
+    root = Path(sys.executable if frozen else __file__).resolve().parent
     venv = root / ".venv" / "Scripts" / Path(sys.executable).name
-    if venv.exists() and Path(sys.prefix) != root / ".venv":
+    if not frozen and venv.exists() and Path(sys.prefix) != root / ".venv":
         import subprocess
         return subprocess.call([str(venv), str(root / "app.py"), *sys.argv[1:]])
 
@@ -16,14 +17,16 @@ def main():
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QMessageBox
     from desktop import Window
-    from manager import Manager, save
+    from manager import Manager, ROOT, save
     from folders import FolderDialog
     from locations import FolderError
 
     app = QApplication(sys.argv)
     app.setApplicationName("Age of Wonders 4 Mod Manager")
     app.setStyle("Fusion")
-    app.setWindowIcon(QIcon(str(root / "ui/crest.svg")))
+    app.setWindowIcon(QIcon(str(ROOT / "ui/crest.svg")))
+    if "--smoke-test" in sys.argv:
+        return smoke_test(app, root, ROOT)
     (root / "data").mkdir(exist_ok=True)
     lock = QLockFile(str(root / "data/desktop.lock"))
     lock.setStaleLockTime(0)
@@ -44,11 +47,34 @@ def main():
     return app.exec()
 
 
+def smoke_test(app, root, resources):
+    """Exercise the packaged runtime and native controls without touching game data."""
+    from tempfile import TemporaryDirectory
+    from desktop import Window
+    from manager import Manager, HOME
+    with TemporaryDirectory() as scratch:
+        base = Path(scratch)
+        doc = base / "Age of Wonders 4"
+        (doc / "mods").mkdir(parents=True)
+        workshop = base / "workshop/content/1669000"
+        (workshop / "123").mkdir(parents=True)
+        (workshop / "123/Smoke.acp").write_bytes(b"TEST.RPK\0")
+        manager = Manager(base / "data", doc, base / "game", workshop)
+        window = Window(manager)
+        window.show()
+        app.processEvents()
+        ok = (root == HOME and (resources / "ui/crest.svg").is_file()
+              and not app.windowIcon().pixmap(32, 32).isNull()
+              and window.left.topLevelItemCount() == 1 and not window.grab().isNull())
+        window.close()
+        return 0 if ok else 1
+
+
 def report(kind, value, tb):
     text = "".join(traceback.format_exception(kind, value, tb))
     if sys.stderr:
         print(text, file=sys.stderr)
-    if os.name == "nt":
+    if os.name == "nt" and "--smoke-test" not in sys.argv:
         import ctypes
         ctypes.windll.user32.MessageBoxW(None, text, "AoW4 Mod Manager", 16)
 

@@ -96,6 +96,21 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(saved.prefs["dark"])
         self.assertEqual(saved.enabled(),["3","1"])
 
+    def test_clone_menu_and_rpk_filter(self):
+        w = self.w
+        (self.paths[1]/"content_load.json").write_text("{}")
+        menu = w.menu("2")
+        with patch.object(w, "refresh") as refresh:
+            next(a for a in menu.actions() if a.text()=="Clone local").trigger()
+            refresh.assert_called_once_with("clone",("2","test.acp"))
+        self.assertFalse(any(a.text()=="Clone local" for a in w.menu("local:test").actions()))
+        w.mods["2"]["stale"] = ["TEST.RPK"]
+        w.rpk_filter.click()
+        w.scope.setCurrentText("Newer RPKs")
+        self.assertEqual(w.left.topLevelItemCount(),1)
+        self.assertEqual(w.right.topLevelItemCount(),1)
+        self.assertEqual(w.manager.enabled(),["2","3"])
+
     def test_workshop_menu_opens_steam_client(self):
         key = "3469068865"
         menu = self.w.menu(key)

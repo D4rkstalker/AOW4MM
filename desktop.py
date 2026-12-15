@@ -1,5 +1,6 @@
 """Native playlist editor. All changes to the game go through Manager."""
 from collections import Counter, defaultdict
+from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
@@ -19,14 +20,18 @@ class Refresh(QThread):
     """Keep Steam requests and filesystem scans off the event loop."""
     ready = Signal(object)
 
-    def __init__(self, manager, op):
+    def __init__(self, manager, op, clone=None):
         super().__init__()
         self.manager = manager
         self.op = op
+        self.clone = clone
+        self.destination = None
 
     def run(self):
         try:
-            if self.op == "sync":
+            if self.op == "clone":
+                result, self.destination = self.manager.clone_workshop(*self.clone)
+            elif self.op == "sync":
                 result = steam.refresh(self.manager.lib.mods, self.manager.cache)
                 save(self.manager.cachefile, result)
             else:
@@ -160,10 +165,14 @@ class Window(QMainWindow):
         self.hide.setToolTip("Hide all mods already in this playlist, including disabled ones")
         self.hide.setChecked(self.prefs["hide"])
         self.hide.clicked.connect(self.hide_changed)
-        self.old = QCheckBox("Outdated only")
+        self.rpk_filter = QCheckBox("Newer RPKs")
+        self.rpk_filter.setToolTip("Only mods whose hooked game files were modified after the mod update")
+        self.rpk_filter.toggled.connect(self.filter_library)
+        self.old = QCheckBox("Outdated")
+        self.old.setToolTip("Filter by release count or calendar cutoff")
         self.old.toggled.connect(self.filter_library)
         self.cutoff = button("", self.edit_cutoff, "ghost","Set the outdated threshold")
-        line(panel,self.hide,self.old,None,self.cutoff,margin=15,gap=14)
+        line(panel,self.hide,self.old,self.rpk_filter,None,self.cutoff,margin=15,gap=10)
         panel.addWidget(self.left,1)
 
     def build_order(self):
@@ -174,7 +183,7 @@ class Window(QMainWindow):
         line(panel,label("Load order","title"),self.count,None,self.overlaps,margin=15)
         self.find = search("Search playlist by mod name")
         self.find.textChanged.connect(self.filter_order)
-        self.scope = combo(["All mods","Enabled","Disabled","Missing"])
+        self.scope = combo(["All mods","Enabled","Disabled","Missing","Newer RPKs"])
         self.scope.currentIndexChanged.connect(self.filter_order)
         self.playlist_sort = combo(["Load order", *SORT_OPTIONS])
         self.playlist_sort.setAccessibleName("Sort playlist view")
@@ -229,11 +238,11 @@ class Window(QMainWindow):
     def note(self, text=""):
         d = self.data
         if self.worker:
-            text = "Contacting Steam…" if self.worker.op=="sync" else "Scanning files…"
-        elif d["warnings"]:
+            text = {"sync":"Contacting Steam…", "clone":"Copying to local mods…"}.get(self.worker.op, "Scanning files…")
+        elif not text and d["warnings"]:
             text = d["warnings"][0]
         self.status.setText(text or d["message"] or f"Saved locally   ·   Steam sync   {stamp(d['checked'])}")
-        self.status.setToolTip("\n".join(d["warnings"]) or self.status.text())
+        self.status.setToolTip(text or "\n".join(d["warnings"]) or self.status.text())
 
     def filter_library(self):
         query = self.query.text().strip().casefold()
@@ -244,6 +253,8 @@ class Window(QMainWindow):
         keys = []
         for key, m in self.mods.items():
             if self.prefs["hide"] and key in self.positions:
+                continue
+            if self.rpk_filter.isChecked() and not m.get("stale"):
                 continue
             if self.old.isChecked() and not outdated(m,self.prefs):
                 continue
@@ -267,7 +278,7 @@ class Window(QMainWindow):
     def filter_order(self):
         q = self.find.text().casefold().strip()
         scope = self.scope.currentIndex()
-        visible = [k for k in self.ids if (True,k not in self.off,k in self.off,k in self.absent)[scope]
+        visible = [k for k in self.ids if (True,k not in self.off,k in self.off,k in self.absent,self.mod(k).get("stale"))[scope]
                    and contains(q,self.mod(k))]
         sorted_view = self.playlist_sort.currentIndex() != 0
         if sorted_view:
@@ -345,18 +356,19 @@ class Window(QMainWindow):
         if disabled:
             self.note("Disabled dependents   ·   " + self.names(disabled))
 
-    def refresh(self,op):
+    def refresh(self,op,clone=None):
         if self.worker:
             return
         self.sync.setEnabled(False)
         self.scan.setEnabled(False)
-        self.worker = Refresh(self.manager,op)
+        self.worker = Refresh(self.manager,op,clone)
         self.worker.ready.connect(self.refreshed)
         self.worker.start()
         self.note()
 
     def refreshed(self,result):
         self.worker.wait()
+        destination = self.worker.destination
         self.worker.deleteLater()
         self.worker = None
         self.sync.setEnabled(True)
@@ -369,6 +381,11 @@ class Window(QMainWindow):
         else:
             self.manager.cache = result
         self.render()
+        if destination:
+            self.note(f"Cloned to {destination}")
+            QMessageBox.information(self, "Clone local",
+                                    f"Copied to {destination}\n\nThe playlist is unchanged. Find the copy under Local. "
+                                    "Disable the Workshop original before enabling its clone.")
 
     def tick(self):
         try:
@@ -439,6 +456,17 @@ class Window(QMainWindow):
                 self.manager.open_folder(key)
             except (OSError,ValueError) as exc:
                 self.error(exc)
+        elif op=="clone":
+            files = sorted(p.name for p in Path(self.mod(key)["path"]).glob("*.acp") if p.is_file())
+            if not files:
+                self.error("No root ACP file found. Rescan the Workshop folder.")
+                return
+            chosen = files[0]
+            if len(files) > 1:
+                chosen, ok = QInputDialog.getItem(self,"Clone local","Use this ACP for the folder name",files,0,False)
+                if not ok:
+                    return
+            self.refresh("clone",(key,chosen))
         elif op=="details":
             self.details(key)
         elif op=="workshop":
@@ -469,6 +497,8 @@ class Window(QMainWindow):
         add("Mod details","details")
         if key.isdecimal():
             add("Open in Steam Workshop","workshop")
+            if self.mod(key).get("path") and not self.mod(key).get("missing"):
+                add("Clone local","clone",not self.worker and not self.test and not self.data["busy"])
         if any(key in group[1] for group in self.groups):
             add("Potential conflicts","conflicts")
         if not self.test:
@@ -561,7 +591,9 @@ class Window(QMainWindow):
                  f"{behind} releases behind" if behind is not None else "Unknown release count",
                  mod.get("path","Missing on disk")]
         if mod.get("pending"):
-            lines.append("A newer version is available on Steam.")
+            lines.append("A newer version is available on Steam. Hook comparison uses the installed version.")
+        if mod.get("clone_of"):
+            lines.append(f"Local copy of Workshop item {mod['clone_of']}")
         if mod.get("partial"):
             lines.append("Partial ACP scan. Some references may be missing or unrelated.")
         if mod.get("deps"):
@@ -574,9 +606,17 @@ class Window(QMainWindow):
         text.setPlainText("\n".join(filter(None,lines)))
         layout.addWidget(text)
         tree = QTreeWidget()
-        tree.setHeaderLabel(f"RPK hooks   ·   {len(mod['hooks'])}")
-        for file,entries in mod["hooks"].items():
-            item = QTreeWidgetItem(tree,[f"{file}   ·   {len(entries)} entries"])
+        when = stamp(mod.get("installed"), exact=True)
+        tree.setHeaderLabel(f"{mod.get('hook_label','RPK dates unknown')}   ·   Compared with {when}")
+        tree.setToolTip("Modified dates are a compatibility hint. A newer pack may have changed unrelated entries.")
+        tree.setWordWrap(True)
+        stale = set(mod.get("stale", []))
+        for file,entries in sorted(mod["hooks"].items(),key=lambda pair: (pair[0] not in stale, pair[0])):
+            pack_time = self.manager.lib.rpk_times.get(file)
+            status = ("Newer" if file in stale else "Unknown" if file in mod.get("unknown_hooks",[]) else "Up to date")
+            item = QTreeWidgetItem(tree,[f"{file}   ·   {len(entries)} entries\n{status}   ·   {stamp(pack_time, exact=True)}"])
+            if file in stale:
+                item.setForeground(0,self.colors[6])
             for uid in entries:
                 QTreeWidgetItem(item,[self.entry(file,uid)])
         layout.addWidget(tree,1)

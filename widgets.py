@@ -13,8 +13,9 @@ LEFT = Qt.AlignLeft | Qt.AlignVCenter
 CENTER = Qt.AlignCenter
 
 
-def stamp(ts):
-    return datetime.fromtimestamp(ts).strftime("%d %b %Y").lstrip("0") if ts else "Unknown date"
+def stamp(ts, exact=False):
+    fmt = "%d %b %Y %H:%M:%S" if exact else "%d %b %Y"
+    return datetime.fromtimestamp(ts).strftime(fmt).lstrip("0") if ts else "Unknown date"
 
 
 def label(text, name=""):
@@ -203,17 +204,21 @@ class Rows(QStyledItemDelegate):
             stop = end-49
             if disabled:
                 detail = "Disabled"
-        box = QRect(stop-77, y+(9 if detail else 20), 77, 24)
-        if color == amber:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(warm)
-            painter.drawRoundedRect(box, 5, 5)
-        text(box, status, color, 12, False, CENTER)
-        if detail:
-            text(box.translated(0,22), detail, muted if disabled else amber, 12, False, CENTER)
-        stop -= 82
+        check = mod.get("hook_status")
+        hook_text = mod.get("hook_label", "RPK dates unknown")
+        label_box = QRect(stop-135, y+32, 135, 22)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(warm if check == "stale" else soft if check == "current" else Qt.NoBrush)
+        painter.drawRoundedRect(label_box, 5, 5)
+        text(label_box,hook_text,amber if check == "stale" else accent if check == "current" else muted,12,True,CENTER)
+        text(QRect(stop-135,y+9,135,21),status,color,12,False,CENTER)
+        stop -= 142
         info = ("Local  ·  " if mod.get("local") else "") + mod.get("uploader","") + "  ·  " + stamp(mod.get("updated"))
         text(QRect(x,y+10,stop-x,22), mod["name"], muted if disabled and right else ink, 14, True)
+        if detail:
+            detail_width = 59
+            text(QRect(x,y+33,detail_width,20), detail, muted if disabled else amber,12,True)
+            x += detail_width
         text(QRect(x,y+33,stop-x,20), "Missing on disk" if missing else info, amber if missing else muted)
         if right:
             cx = end-64

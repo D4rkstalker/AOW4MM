@@ -1,5 +1,11 @@
 # Age of Wonders 4 Mod Manager
 
+## Portable Windows download
+
+Extract **AOW4MM-Windows-x64.zip** into a writable folder and run **AOW4MM.exe**. Python and Qt are included. The app creates its own `data` folder beside the executable on first run. To keep your existing playlists, exit the game and manager, then put the new executable beside your existing `data` folder. Keep this folder when upgrading. Click **Sync Steam** on first use to populate Workshop and release metadata.
+
+## Running from source
+
 Double-click **Start AOW4MM.cmd** for the native Windows application. The launcher uses PySide6 Essentials in a private `.venv` and installs it from PyPI if missing. The main window runs without a browser or local server. Right-click a Workshop mod and choose **Open in Steam Workshop** to open the item in the Steam desktop client. The mod details button uses the same link.
 
 If the previous browser version is still running, close its console before editing playlists here. Both versions use the same playlist file.
@@ -26,6 +32,21 @@ Use **Folders** in the header to check or change these locations.
 - In **Load order**, uncheck a row to disable it or check it again to enable it. Space toggles the focused row. Disabled mods retain their positions and are excluded from launches, conflict checks and binary tests. Filter the right pane to show enabled, disabled or missing entries.
 - Sort the playlist view independently by **Name**, **Last updated** (newest first), or **Uploader**. Row numbers always show the saved load order. Switch back to **Load order** to reorder mods. Sorting leaves game launches and binary-test splits unchanged.
 - The header switches between **Dark theme** and **Light theme**. Theme, hide and cutoff preferences persist in `data/settings.json` across playlists and restarts.
+
+## Clone local
+
+Right-click an installed Workshop mod in either pane and choose **Clone local**. The manager copies all files, including metadata and nested folders, into the local mods directory under Game Documents. A root file named `Example.acp` produces `mods/Example/`. Choose which name to use if there are multiple root ACP files. Existing directories are never overwritten. The Workshop subscription and load order stay unchanged.
+
+Find the copy with the **Local** filter. Disable the Workshop original before enabling the copy because they share the same internal package ID. The copy retains its installed update date until local files change. Subsequent Workshop updates do not modify it.
+
+## RPK dates
+
+The second indicator on each mod compares the installed update time to the modification time of each distinct hooked RPK under the game's Content folder, including DLC. **Newer RPKs** filters by this check independently of the release threshold. Double-click a mod to inspect the timestamps. **Rescan** refreshes these dates after a game update.
+
+- **X outdated RPK hooks** counts files newer than the installed mod. A newer file might have changed unrelated entries. Reinstalling or verifying game files can also change their timestamps.
+- Green **No outdated patches** means the mod is behind on announcements and none of its verified hooks is newer. This does not prove compatibility.
+- **No RPK hooks** and **RPK dates unknown** are neutral. Missing dates, unmatched filenames and partial scans cannot produce a green result.
+- When Steam reports an update that is still pending, the RPK check uses the installed timestamp. The release count continues to use the latest known Workshop timestamp.
 
 ## Playlists
 
@@ -58,6 +79,12 @@ Exit the game after testing and choose **Worked** or **Failed**. Worked switches
 - By default, **Outdated only** includes mods at least one Steam release or hotfix announcement behind. Click the footer to inspect the list. News titles are filtered to exclude previews and beta posts. Unannounced builds and unusual titles can be missed. Older mods can still work.
 - Subscription status comes from Steam's local Workshop manifest with launcher and disk fallbacks. It can lag the online account. Steam's [Workshop details API](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage) returns titles, creator IDs and timestamps. The [news API](https://partner.steamgames.com/doc/webapi/ISteamNews) supplies announcements. Results are cached in `data/steam.json`. Sync sends numeric Workshop IDs to Steam. Local mod names and files stay on this computer.
 - Uploader labels use a package author associated with the Steam creator or the numeric ID. Optionally, if the environment provides `STEAM_WEB_API_KEY`, sync also retrieves [Steam profile names](https://partner.steamgames.com/doc/webapi/ISteamUser). Local mod dates use file modification times.
+
+## Building a portable release
+
+On Windows x64 with 64-bit Python 3.14, run **Build portable.cmd** in the source directory. The first build needs network access for dependencies. It creates a private build environment, runs the test suite, builds a windowed single-file executable using PyInstaller and tests it in a temporary folder with a restricted PATH. The ZIP includes source and notices using a fixed file list. It excludes all personal playlists, cache files, mods and backups.
+
+Distribute `dist/AOW4MM-Windows-x64.zip`. A standalone `dist/AOW4MM.exe` and checksums in `dist/SHA256SUMS.txt` are also generated. The build does not sign or publish the executable.
 
 ## Development
 
