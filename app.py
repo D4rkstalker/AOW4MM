@@ -43,6 +43,7 @@ def main():
                 return 0
             save(root / "data/folders.json", picker.manual)
     window = Window(manager)
+    window.check_playlists()
     window.show()
     return app.exec()
 
@@ -61,6 +62,7 @@ def smoke_test(app, root, resources):
         (workshop / "123/Smoke.acp").write_bytes(b"TEST.RPK\0")
         manager = Manager(base / "data", doc, base / "game", workshop)
         window = Window(manager)
+        window.check_playlists()
         window.show()
         app.processEvents()
         ok = (root == HOME and (resources / "ui/crest.svg").is_file()

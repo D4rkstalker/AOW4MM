@@ -15,17 +15,31 @@ import time
 from library import Library, clone_local, resolve_packages
 import steam
 import locations
+import playsets
 
 ROOT = Path(__file__).resolve().parent  # bundled read-only application resources
 HOME = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else ROOT
-DEFAULTS = dict(dark=False, hide=False, threshold=1, cutoff=None)
+DEFAULTS = dict(dark=False, hide=False, threshold=1, cutoff=None, version="latest")
 
 
-def outdated(mod, prefs):
+def preferences(saved):
+    # Older settings stored 1 + no date even when only theme or visibility was changed.
+    if "version" not in saved and (saved.get("cutoff") or saved.get("threshold", 1) != 1):
+        saved = dict(saved, version=None)
+    return DEFAULTS | saved
+
+
+def matches_update_filter(mod, prefs, latest=None):
+    """Return None when the date or release count is unknown so it stays uncolored."""
+    stamp = mod.get("updated")
+    version = prefs.get("version")
+    if version:
+        release = latest if version == "latest" else version
+        return stamp > release["date"] if stamp and release else None
     if prefs["cutoff"]:
-        stamp = mod.get("updated")
-        return bool(stamp and date.fromtimestamp(stamp) < date.fromisoformat(prefs["cutoff"]))
-    return (mod.get("behind") or 0) >= prefs["threshold"]
+        return date.fromtimestamp(stamp) > date.fromisoformat(prefs["cutoff"]) if stamp else None
+    behind = mod.get("behind")
+    return behind <= prefs["threshold"] if behind is not None else None
 
 
 def conflicts(mods, enabled):
@@ -129,23 +143,64 @@ def trial_order(mods, order, candidates):
 
 
 def subset(test):
+    """Candidates under test, excluding mods kept from earlier trials."""
     pool = test["pool"]
     split = (len(pool) + 1) // 2
     return pool[split:] if test["second"] else pool[:split]
 
 
+def trial_parts(test):
+    """Return the working group and candidates for the current launch."""
+    if not test:
+        return [], []
+    if test.get("manual"):
+        return [], test["manual"]
+    if test.get("result"):
+        return [], []
+    return test.get("kept", []), subset(test)
+
+
+def test_statuses(test):
+    """A failed group implicates its additions, not the working group."""
+    statuses = {}
+    if test:
+        for record in test["history"]:
+            if record["passed"]:
+                statuses.update(dict.fromkeys(record["ids"], "Worked"))
+            else:
+                for key in record["ids"]:
+                    # Also flag previously untested requirements in the failed run.
+                    statuses.setdefault(key, "Failed")
+                statuses.update(dict.fromkeys(record.get("candidates", record["ids"]), "Failed"))
+    return statuses
+
+
 def answer(test, passed):
-    if not test["launched"] or test.get("result"):
+    if not test["launched"] or test.get("paused"):
         raise ValueError("Launch this trial before recording its result.")
-    trial = subset(test)
+    kept, trial = trial_parts(test)
+    if not trial:
+        raise ValueError("No active trial.")
     # Restored prerequisites are part of the run, not the next split.
-    actual = test.pop("actual", trial)
-    test["history"].append(dict(ids=actual, candidates=trial, passed=passed))
+    actual = test.pop("actual", kept + trial)
+    record = dict(ids=actual, candidates=trial, kept=kept, passed=passed)
+    test["history"].append(record)
     test["launched"] = False
+    if test.pop("manual", None):
+        record["manual"] = True
+        return
     if not passed:
         test.update(pool=trial, second=False)
         if len(trial) == 1:
             test["result"] = "suspect"
+    elif test.get("cumulative"):
+        # A later candidate loaded as a requirement is already in the working set.
+        loaded = set(actual)
+        test["kept"] = kept + trial
+        test["pool"] = [key for key in test["pool"] if key not in loaded]
+        if not test["pool"]:
+            had_failure = any(not h["passed"] and not h.get("manual") for h in test["history"])
+            test["result"] = "inconclusive" if had_failure else "passed"
     elif test["second"] or len(test["pool"]) == 1:
         test["result"] = "inconclusive"
     else:
@@ -201,7 +256,7 @@ class GameSession:
             self.restore()
         return False
 
-    def launch(self, paths):
+    def launch(self, paths, continue_game=False):
         if self.busy() or game_running():
             raise ValueError("Close Age of Wonders 4 before launching again.")
         if not self.exe.is_file():
@@ -227,7 +282,10 @@ class GameSession:
         self.message = ""
         try:
             atomic(self.target, payload)
-            self.proc = subprocess.Popen([str(self.exe)], cwd=self.exe.parent)
+            args = [str(self.exe)]
+            if continue_game:
+                args.append("--continuelastsave")
+            self.proc = subprocess.Popen(args, cwd=self.exe.parent)
         except Exception:
             self.restore()
             raise
@@ -239,7 +297,7 @@ class Manager:
         self.file = data / "playlists.json"
         self.settings_file = data / "settings.json"
         self.clone_file = data / "clones.json"
-        self.prefs = DEFAULTS | load(self.settings_file, {})
+        self.prefs = preferences(load(self.settings_file, {}))
         self.cachefile = data / "steam.json"
         self.cache = load(self.cachefile, {})
         if doc is None and game is None and workshop is None:
@@ -255,10 +313,15 @@ class Manager:
             raise locations.FolderError(f"Cannot scan game folders. {exc}") from exc
         self.rev = time.time_ns() // 1000000
         self.state = load(self.file, None)
+        self.linked = self.lib.launcher_path.is_file()
+        self.backed_up = False
         if self.state is None:
-            lists = dict(self.lib.lists) or {"My playlist": []}
-            self.state = dict(lists=lists, current=self.lib.active or next(iter(lists)), test=None,
-                              disabled=deepcopy(self.lib.disabled))
+            if self.lib.launcher and self.lib.launcher.state["lists"]:
+                self.state = deepcopy(self.lib.launcher.state)
+                self.state["current"] = self.state["current"] or next(iter(self.state["lists"]))
+                self.state["test"] = None
+            else:
+                self.state = dict(lists={"My playlist": []}, current="My playlist", test=None, disabled={})
             save(self.file, self.state)
         self.state.setdefault("disabled", {})
         self.saved = deepcopy(self.state)
@@ -276,11 +339,51 @@ class Manager:
         session = GameSession(paths[0], paths[1], self.file.parent)
         save(self.file.parent / "folders.json", manual)
         self.paths, self.lib, self.session = paths, library, session
+        self.linked = library.launcher_path.is_file()
+        self.backed_up = False
+
+    def check_playlists(self):
+        launcher = playsets.read(self.lib.launcher_path)
+        if launcher is None:
+            if self.linked:
+                raise ValueError("The launcher database disappeared. Check Game Documents in Folders.")
+            return None
+        self.linked = True
+        self.lib.launcher = launcher
+        self.lib.labels = launcher.labels
+        if not playsets.matches(self.state, launcher.state):
+            return launcher.state
+        return None
+
+    def reconcile(self, remote, choices, active):
+        """Each differing name takes its entire ordered list from the chosen side."""
+        merged = deepcopy(self.saved)
+        for name in playsets.differences(self.saved, remote):
+            if choices.get(name) not in ("manager", "launcher"):
+                raise ValueError("Choose a source for each playlist.")
+            if choices[name] == "launcher":
+                if name in remote["lists"]:
+                    for field in ("lists", "disabled"):
+                        merged[field][name] = remote[field][name].copy()
+                else:
+                    merged["lists"].pop(name)
+                    merged["disabled"].pop(name, None)
+        if active not in merged["lists"]:
+            raise ValueError("Keep at least one playlist and choose an active playlist.")
+        merged["current"] = active
+        if active != self.saved["current"] or playsets.entries(merged, active) != playsets.entries(self.saved, active):
+            merged["test"] = None
+        self.state = merged
+        self.commit(expected=remote)
 
     def settings(self, **changes):
+        if "cutoff" in changes or "threshold" in changes:
+            changes.setdefault("version", None)
         prefs = self.prefs | changes
-        if not 1 <= prefs["threshold"] <= 999:
-            raise ValueError("Choose between 1 and 999 updates.")
+        if prefs["version"]:
+            prefs["cutoff"] = None
+        if not 0 <= prefs["threshold"] <= 999:
+            raise ValueError("Choose between 0 and 999 updates.")
         if prefs["cutoff"]:
             date.fromisoformat(prefs["cutoff"])
         save(self.settings_file, prefs)
@@ -343,19 +446,20 @@ class Manager:
         return dict(**self.state, **self.status(), mods=steam.enrich(self.lib.mods, self.cache, self.lib.rpk_times),
                     enabled=self.enabled(),
                     missing=missing,
-                    names=self.lib.names, imports=list(self.lib.lists), paths=list(map(str, self.paths)),
+                    names=self.lib.names, imports=list(self.lib.launcher.state["lists"]) if self.lib.launcher else [],
+                    linked=self.linked, paths=list(map(str, self.paths)),
                     warnings=self.lib.warnings + self.cache.get("warnings", []),
                     patches=self.cache.get("patches", []), checked=self.cache.get("checked"),
                     count=self.cache.get("count", 0), newsTime=self.cache.get("newsTime"))
 
-    def launch(self, ids):
+    def launch(self, ids, continue_game=False):
         paths = []
         for key in ids:
             mod = self.lib.mods.get(key)
             if not mod or mod.get("missing") or not any(Path(mod["path"]).glob("*.acp")):
                 raise ValueError(f"Missing mod {key}. Rescan, disable or remove it first.")
             paths.append(mod["path"])
-        self.session.launch(paths)
+        self.session.launch(paths, continue_game)
 
     def edit(self, ids, off, approved):
         """Plan a complete change before persisting any part of it."""
@@ -397,14 +501,19 @@ class Manager:
         approved = req.get("approved")
         cascade = []
         name = str(req.get("name", "")).strip()
-        if test and op not in ("stop", "trial", "pass", "fail", "scan", "sync"):
-            raise ValueError("Finish the binary test first.")
+        launch_options = {"continue_game": True} if req.get("continue_game") else {}
+        if test and op not in ("stop", "scan", "sync"):
+            allowed = ("resume", "launch") if test.get("paused") else ("pause", "trial", "pass", "fail", "manual")
+            if op not in allowed:
+                raise ValueError("Resume or end the paused test first." if test.get("paused") else
+                                 "Pause the test to launch normally, or end it to edit the playlist.")
         if op in ("new", "copy", "rename", "import"):
             if not name or len(name) > 100 or name in lists or name in ("__proto__", "constructor"):
                 raise ValueError("Enter a unique playlist name of up to 100 characters.")
             if op == "import":
-                lists[name] = self.lib.lists[req["source"]].copy()
-                disabled[name] = self.lib.disabled[req["source"]].copy()
+                source = self.lib.launcher.state
+                lists[name] = source["lists"][req["source"]].copy()
+                disabled[name] = source["disabled"][req["source"]].copy()
             else:
                 lists[name] = [] if op == "new" else selected.copy()
                 disabled[name] = [] if op == "new" else disabled.get(current, []).copy()
@@ -432,50 +541,89 @@ class Manager:
             save(self.cachefile, self.cache)
         elif op == "scan":
             self.lib = Library(*self.paths)
+        elif op == "launch" and test:
+            # A paused test owns the playlist. Restore dependencies only for this run.
+            self.launch(trial_order(self.lib.mods, selected, self.enabled()), **launch_options)
         elif op == "launch":
             plan, enabled_off = self.enable_required(selected, off, self.enabled(), approved)
             if plan != selected or enabled_off != off:
                 lists[current] = plan
                 disabled[current] = [key for key in plan if key in enabled_off]
                 self.commit()
-            self.launch(self.enabled())
-        elif op == "stop" and test:
+            self.launch(self.enabled(), **launch_options)
+        elif op in ("pause", "resume", "stop") and test:
             if self.session.busy():
                 raise ValueError("Exit the game first.")
-            state["test"] = None
-        elif op in ("start", "trial", "pass", "fail"):
+            if op == "stop":
+                state["test"] = None
+            else:
+                test["paused"] = op == "pause"
+        elif op in ("start", "trial", "pass", "fail", "manual"):
             if self.session.busy():
                 raise ValueError("Exit the game before continuing the test.")
+            review = False
             if op == "start":
                 enabled = self.enabled()
                 if not enabled:
                     raise ValueError("Enable at least one mod before testing.")
                 dependencies(self.lib.mods, enabled)
-                test = dict(pool=enabled, second=False, launched=False, history=[])
+                test = dict(pool=enabled, second=False, launched=False, history=[],
+                            cumulative=req.get("cumulative", False), kept=[])
                 state["test"] = test
-            elif not test or test.get("result"):
+            elif op == "manual":
+                if test and test["launched"]:
+                    raise ValueError("Report the previous trial first.")
+                chosen = set(req["ids"])
+                if not chosen or not chosen.issubset(selected):
+                    raise ValueError("Select mods from this playlist first.")
+                ids = [key for key in selected if key in chosen]
+                dependencies(self.lib.mods, ids)
+                if not test:
+                    test = dict(pool=[], second=False, launched=False, history=[])
+                    state["test"] = test
+                test["manual"] = ids
+            elif not trial_parts(test)[1]:
                 raise ValueError("No active trial.")
             if op in ("pass", "fail"):
+                review = req.get("review", False) or "manual" in test
                 answer(test, op == "pass")
             # Persist the next subset first, so a failed launch can be retried.
             self.commit()
-            if not test.get("result"):
-                actual = trial_order(self.lib.mods, selected, subset(test))
-                self.launch(actual)
+            kept, candidates = trial_parts(test)
+            if candidates and not review:
+                actual = trial_order(self.lib.mods, selected, kept + candidates)
+                self.launch(actual, **launch_options)
                 test["actual"] = actual
                 test["launched"] = True
         else:
             raise ValueError("Action unavailable")
-        self.commit()
+        self.commit(rename=current if op == "rename" else None)
         return cascade
 
-    def commit(self):
+    def commit(self, *, expected=None, rename=None):
+        replaced = False
         try:
-            if sha256(self.file.read_bytes()).digest() != self.digest:
+            original = self.file.read_bytes()
+            if sha256(original).digest() != self.digest:
                 raise ValueError("Playlists changed on disk. Restart the manager to reload them.")
-            save(self.file, self.state)
+            changed = not playsets.matches(self.saved, self.state)
+            path = self.lib.launcher_path
+            if (changed or expected is not None) and (self.linked or path.is_file()):
+                with playsets.transaction(path, expected if expected is not None else self.saved,
+                                          self.state, self.lib.mods, rename,
+                                          self.file if expected is not None or not self.backed_up else None) as live:
+                    if self.state != self.saved:
+                        save(self.file, self.state)
+                        replaced = True
+                self.linked = self.backed_up = True
+                self.lib.launcher = live
+                self.lib.labels = live.labels
+            elif self.state != self.saved:
+                save(self.file, self.state)
         except Exception:
             self.state = deepcopy(self.saved)
+            if replaced:  # SQLite commit failed after the JSON was replaced.
+                atomic(self.file, original)
             raise
         self.digest = sha256(self.file.read_bytes()).digest()
         self.saved = deepcopy(self.state)

@@ -51,14 +51,23 @@ class Formats(unittest.TestCase):
         self.assertTrue(invalid["partial"])
         self.assertNotIn("requires",invalid)
 
-    def test_outdated_boundaries(self):
-        mod = {"behind": 4, "updated": datetime(2026, 5, 1, 16).timestamp()}
-        self.assertTrue(manager.outdated(mod, dict(threshold=4, cutoff=None)))
-        self.assertFalse(manager.outdated(mod, dict(threshold=5, cutoff=None)))
-        self.assertFalse(manager.outdated(mod, dict(cutoff="2026-05-01")))
-        self.assertTrue(manager.outdated(mod, dict(cutoff="2026-05-02")))
-        self.assertFalse(manager.outdated({}, manager.DEFAULTS))
-        self.assertFalse(manager.outdated({}, dict(cutoff="2026-05-01")))
+    def test_max_updates_behind(self):
+        prefs = dict(threshold=4, cutoff=None)
+        for behind in (0, 3, 4):
+            self.assertTrue(manager.matches_update_filter(dict(behind=behind), prefs))
+        self.assertFalse(manager.matches_update_filter(dict(behind=5), prefs))
+        self.assertIsNone(manager.matches_update_filter(dict(behind=None), prefs))
+        prefs["threshold"] = 0
+        self.assertTrue(manager.matches_update_filter(dict(behind=0), prefs))
+        self.assertFalse(manager.matches_update_filter(dict(behind=1), prefs))
+        self.assertIsNone(manager.matches_update_filter({}, prefs))
+
+    def test_after_calendar_date(self):
+        prefs = dict(cutoff="2026-05-01")
+        midnight = datetime(2026, 5, 2).timestamp()
+        self.assertFalse(manager.matches_update_filter(dict(updated=midnight-1), prefs))
+        self.assertTrue(manager.matches_update_filter(dict(updated=midnight), prefs))
+        self.assertIsNone(manager.matches_update_filter({}, prefs))
 
     def test_real_target_not_cross_reference(self):
         key = "000003E8000000A8"
@@ -79,6 +88,28 @@ class Formats(unittest.TestCase):
         info, refs = library.package(b"broken\0hero_events.rpk\0")
         self.assertTrue(info["partial"])
         self.assertEqual(refs, {"HERO_EVENTS.RPK": set()})
+
+    def test_numbered_releases(self):
+        titles = ["Ogre Update 1.2", "Age of Wonders 4 - Mystic Update 1.1 Hotfix #2",
+                  "Age of Wonders 4: Manta 1.2.1 Update - 10/12/2026",
+                  "Manta 1.2.1 Hotfix", "Manta 1.3 Update Open Beta",
+                  "PC Hotfix [26.05.23]", "The Watcher Update is Here!", "Minor Patch - 26/5/2023"]
+        updates = steam.versioned_updates([dict(title=t, date=i+1) for i,t in enumerate(titles)])
+        self.assertEqual([u["label"] for u in updates], ["Manta 1.2.1 Hotfix", "Manta 1.2.1",
+                                                        "Mystic 1.1 Hotfix #2", "Ogre 1.2"])
+        self.assertEqual(updates[0]["date"], 4)
+        for prefs in (manager.DEFAULTS, dict(version=updates[0])):
+            self.assertFalse(manager.matches_update_filter(dict(updated=3), prefs, updates[0]))
+            self.assertFalse(manager.matches_update_filter(dict(updated=4), prefs, updates[0]))
+            self.assertTrue(manager.matches_update_filter(dict(updated=5), prefs, updates[0]))
+            self.assertIsNone(manager.matches_update_filter(dict(updated=0), prefs, updates[0]))
+        self.assertIsNone(manager.matches_update_filter(dict(updated=1,behind=2), manager.DEFAULTS, None))
+
+    def test_legacy_threshold_migration(self):
+        self.assertEqual(manager.preferences(dict(threshold=1, cutoff=None, dark=True))["version"], "latest")
+        self.assertIsNone(manager.preferences(dict(threshold=3, cutoff=None))["version"])
+        self.assertIsNone(manager.preferences(dict(threshold=1, cutoff="2026-03-03"))["version"])
+        self.assertIsNone(manager.preferences(dict(threshold=1, cutoff=None, version=None))["version"])
 
     def test_announcements(self):
         for title in ["Manta 1.1 Hotfix", "The Watcher Update is Here!", "Wolf Update 1.2",
@@ -265,8 +296,10 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(self.m.enabled(),list("12345"))
         self.m.settings(dark=True,hide=True,threshold=3,cutoff="2026-04-04")
         self.assertEqual(manager.Manager(*self.paths).prefs,self.m.prefs)
+        self.m.settings(threshold=0, cutoff=None)
+        self.assertEqual(manager.Manager(*self.paths).prefs["threshold"], 0)
         with self.assertRaises(ValueError):
-            self.m.settings(threshold=0)
+            self.m.settings(threshold=-1)
         self.act("toggle",key="4")
         self.assertEqual(manager.Manager(*self.paths).enabled(),list("1235"))
 
@@ -313,6 +346,79 @@ class Sandbox(unittest.TestCase):
         self.act("trial")
         self.assertTrue(self.m.state["test"]["launched"])
 
+    def test_pause_launch_continue_and_resume(self):
+        self.act("toggle", key="5")
+        self.act("start", cumulative=True)
+        self.assertEqual(self.proc.call_args.args[0], [str(self.paths[2]/"AOW4.exe")])
+        self.exit()
+        self.act("pass")
+        self.exit()
+        pending = json.loads(self.m.file.read_bytes())["test"]
+        with self.assertRaises(ValueError):
+            self.act("launch")
+        self.act("pause")
+        self.m = manager.Manager(*self.paths)
+        for operation in ("pass", "fail", "trial", "manual", "toggle", "start"):
+            with self.assertRaises(ValueError):
+                self.act(operation)
+        self.proc.return_value.poll.return_value = None
+        self.act("launch", continue_game=True)
+        self.assertEqual(self.proc.call_args.args[0], [str(self.paths[2]/"AOW4.exe"), "--continuelastsave"])
+        loaded = json.loads(self.config.read_bytes())["enabledMods"]
+        self.assertEqual([Path(item["path"]).name for item in loaded], list("1234"))
+        with self.assertRaises(ValueError):
+            self.act("resume")
+        self.exit()
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.act("resume")
+        self.assertEqual(self.m.state["test"], dict(pending, paused=False))
+        self.act("pass", continue_game=True)
+        self.assertEqual(self.proc.call_args.args[0][-1], "--continuelastsave")
+        self.assertEqual(self.m.state["test"]["actual"], list("1234"))
+
+    def test_manual_grid_and_temporary_requirements(self):
+        self.act("toggle", key="4")
+        self.m.lib.mods["4"]["deps"] = ["1"]
+        for invalid in ([], ["6"]):
+            with self.assertRaises(ValueError):
+                self.act("manual", ids=invalid)
+        self.act("manual", ids=["4","2","2"])
+        self.assertEqual(self.m.state["test"]["actual"], list("124"))
+        self.exit()
+        with self.assertRaises(ValueError):
+            self.act("manual", ids=["3"])
+        self.act("fail")
+        self.assertEqual(manager.test_statuses(self.m.state["test"]), {"1":"Failed","2":"Failed","4":"Failed"})
+        self.act("manual", ids=["4"])
+        self.exit()
+        self.act("pass")
+        self.assertEqual(manager.test_statuses(self.m.state["test"]), {"1":"Worked","2":"Failed","4":"Worked"})
+        self.assertEqual(self.proc.call_count, 2)
+        self.act("stop")
+        self.assertEqual(self.m.enabled(), list("1235"))
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_manual_trial_preserves_binary_progress(self):
+        self.act("start", cumulative=True)
+        self.exit()
+        self.act("pass", review=True)
+        self.assertEqual(self.proc.call_count, 1)
+        self.assertEqual(manager.trial_parts(self.m.state["test"]), (list("123"), ["4"]))
+        self.act("manual", ids=["5"])
+        self.exit()
+        self.m = manager.Manager(*self.paths)
+        self.act("fail")
+        self.assertEqual(self.proc.call_count, 2)
+        self.assertEqual(manager.trial_parts(self.m.state["test"]), (list("123"), ["4"]))
+        self.act("trial")
+        self.assertEqual(self.m.state["test"]["actual"], list("1234"))
+        self.exit()
+        self.act("pass")
+        self.exit()
+        self.act("pass")
+        self.assertEqual(self.m.state["test"]["result"], "passed")
+        self.assertEqual(self.proc.call_count, 4)
+
     def test_binary_search(self):
         for op, expected in [("start","123"),("pass","45"),("fail","4"),("pass","5")]:
             self.act(op)
@@ -333,6 +439,66 @@ class Sandbox(unittest.TestCase):
             self.exit()
         self.assertEqual(self.m.state["test"]["result"], "inconclusive")
         self.assertEqual(self.proc.call_count, 2)
+
+    def test_cumulative_cross_half_interaction(self):
+        for sid in "678":
+            folder = self.paths[-1]/sid
+            folder.mkdir()
+            (folder/"Mod.acp").write_bytes(b"TEST.RPK\0")
+        self.act("scan")
+        self.act("order", ids=list("12345678"))
+        self.act("start", cumulative=True)
+        for expected in ("1234", "123456", "12345", "123456"):
+            paths = json.loads(self.config.read_bytes())["enabledMods"]
+            loaded = [Path(d["path"]).name for d in paths]
+            self.assertEqual(loaded, list(expected))
+            self.exit()
+            self.m = manager.Manager(*self.paths)
+            self.act("fail" if {"2", "6"}.issubset(loaded) else "pass")
+        t = self.m.state["test"]
+        self.assertEqual(t["result"], "suspect")
+        self.assertEqual(t["pool"], ["6"])
+        self.assertEqual(t["kept"], list("12345"))
+        self.assertEqual(t["history"][1]["kept"], list("1234"))
+        self.assertEqual(t["history"][1]["candidates"], list("56"))
+        self.assertEqual(self.proc.call_count, 4)
+        self.act("stop")
+        self.assertEqual(self.m.enabled(), list("12345678"))
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_cumulative_all_pass_and_retry(self):
+        self.act("start", cumulative=True)
+        for op, expected in [("pass","123"), ("trial","1234"), ("pass","1234"), ("pass","12345")]:
+            self.assertEqual(self.m.state["test"]["actual"], list(expected))
+            self.exit()
+            self.act(op)
+        self.assertEqual(self.m.state["test"]["result"], "passed")
+        self.assertEqual(len(self.m.state["test"]["history"]), 3)
+        self.assertEqual(self.proc.call_count, 4)
+
+    def test_cumulative_requirements(self):
+        self.act("toggle", key="5")
+        self.m.lib.mods["1"]["deps"] = ["4","5"]
+        self.act("start", cumulative=True)
+        self.assertEqual(self.m.state["test"]["actual"], list("1245"))
+        self.exit()
+        self.act("pass")
+        self.assertEqual(self.m.state["test"]["actual"], list("12345"))
+        self.exit()
+        self.act("pass")
+        t = self.m.state["test"]
+        self.assertEqual(t["result"], "passed")
+        self.assertEqual(t["history"][1]["candidates"], ["3"])
+        self.assertEqual(self.m.enabled(), list("1234"))
+        self.assertEqual(self.proc.call_count, 2)
+
+    def test_cumulative_failure_does_not_repeat(self):
+        self.act("start", cumulative=True)
+        for op, expected in [("fail","123"), ("pass","12"), ("pass","123")]:
+            self.assertEqual(self.m.state["test"]["actual"], list(expected))
+            self.exit()
+            self.act(op)
+        self.assertEqual(self.m.state["test"]["result"], "inconclusive")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,27 @@ def released(title):
         r"\bupdate\s+(?:\d+\.\d+|(?:is |are )?(?:out now|here))\b", title, re.I))
 
 
+def versioned_updates(patches):
+    """Normalize e.g. 'Wolf Update 1.2' and 'Manta 1.2 Update' from Steam history."""
+    updates = []
+    for patch in patches:
+        title = patch.get("title", "").strip()
+        if not released(title) or not patch.get("date"):
+            continue
+        title = re.sub(r"^Age of Wonders 4\s*[:–—-]\s*", "", title, flags=re.I)
+        # The version must adjoin 'update' or 'hotfix'. Dates like [26.05.23] aren't versions.
+        match = re.search(r"\b(?:update|hotfix)\s+(\d+(?:\.\d+)+)\b|"
+                          r"\b(\d+(?:\.\d+)+)\s+(?:update|hotfix)\b", title, re.I)
+        if not match:
+            continue
+        name = title[:match.start()].strip(" :-–—")
+        number = match[1] or match[2]
+        hotfix = re.search(r"\bhotfix(?:\s*#\d+)?", title, re.I)
+        label = " ".join(filter(None, (name, number, hotfix[0] if hotfix else "")))
+        updates.append(dict(label=label, date=patch["date"]))
+    return sorted(updates, key=lambda update: -update["date"])
+
+
 def refresh(ids, previous):
     cache = deepcopy(previous)
     items = cache.setdefault("items", {})

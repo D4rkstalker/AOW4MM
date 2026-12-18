@@ -28,7 +28,11 @@ Use **Folders** in the header to check or change these locations.
 
 - Right-click a mod in either pane and select **Open mod folder** to show its directory in Explorer. Double-click the mod name for details.
 - **Hide in playlist** hides all entries in the current playlist from the library, including disabled ones.
-- Click **≥ 1 update** beside **Outdated only** to set the minimum number of releases behind, or choose a calendar cutoff. The release count is inclusive. A date cutoff flags only mods last updated before the selected local day. Unknown dates are excluded. The amber age labels and **Outdated only** filter use the same rule.
+- Check **Updates** to filter the mod library. Click the cutoff next to it to choose one of three rules. Existing cutoff values carry over to the new filter.
+  - **Last updated after a game version** shows mods updated strictly after the Steam announcement timestamp. **Latest version** follows the newest numbered update or numbered hotfix after each **Sync Steam**. Choose a specific version to keep it pinned across syncs and restarts.
+  - **Last updated after this date** starts at midnight on the following day in local time.
+  - **At most this many game updates behind** includes the limit. A setting of 2 shows mods that are 0, 1 or 2 updates behind. Choose 0 for current mods only.
+- Mods without the required date or count are excluded while the filter is active. Use **Sync Steam** if release history is empty. Amber age labels flag mods outside the cutoff in either pane. **Newer RPKs** stays independent.
 - In **Load order**, uncheck a row to disable it or check it again to enable it. Space toggles the focused row. Disabled mods retain their positions and are excluded from launches, conflict checks and binary tests. Filter the right pane to show enabled, disabled or missing entries.
 - Sort the playlist view independently by **Name**, **Last updated** (newest first), or **Uploader**. Row numbers always show the saved load order. Switch back to **Load order** to reorder mods. Sorting leaves game launches and binary-test splits unchanged.
 - The header switches between **Dark theme** and **Light theme**. Theme, hide and cutoff preferences persist in `data/settings.json` across playlists and restarts.
@@ -50,9 +54,17 @@ The second indicator on each mod compares the installed update time to the modif
 
 ## Playlists
 
-On first start the manager copies Paradox playsets, including disabled entries, into `data/playlists.json` and opens the active playset. Existing manager playlists retain their contents on upgrade. Changes save automatically in the manager. The launcher database is opened read-only.
+Close the Paradox launcher while editing playlists so its open window cannot overwrite changes. AOW4MM syncs with the local `launcher-v2.sqlite` in Game Documents. It does not contact Paradox cloud services.
 
-- Use **New playlist** for a blank list. **Manage** renames, duplicates, deletes or imports a fresh copy of a Paradox playset. Use **Rescan** first if you've edited playsets in Paradox.
+On first use without a manager copy, AOW4MM imports launcher playsets into `data/playlists.json`. On each startup it compares playlist names, mod membership, saved load order, enabled flags and the active playlist. Matching copies open without a prompt.
+
+If the copies differ, select a row to inspect individual changes. Choose **Manager** or **Launcher** per playlist, or use either **Use … for all** button. Choosing the side where a playlist is absent removes it from both copies. Check the active playlist and click **Save to both**. **Cancel** leaves both copies untouched. Reopen the comparison with **Manage → Sync playlists**. A pending difference must be resolved before a playlist edit can be saved.
+
+After sync, editing, renaming, duplicating, deleting and switching playlists automatically saves both copies. The manager checks again before writing to avoid overwriting external changes. If the launcher changed, resolve the differences and retry the last edit. Sorting the view and running binary trials do not edit the launcher playsets. Replacing the active playlist under test ends the test.
+
+Before resolving differences and before the first synced edit of a session, the manager saves a pair of backups under `data/backups/playlists-…`. The SQLite backup contains private launcher data. Keep it local. If the launcher database does not exist, edits save locally. Run the launcher once, close it and select **Rescan** to connect. If the database is locked or unreadable, close the launcher and retry.
+
+- Use **New playlist** for a blank list. **Manage** renames, duplicates, deletes or imports a fresh copy of a Paradox playset. Use **Rescan** to check for edits made in Paradox.
 - Choose **+** on the left to append a mod. Remove it with **×** on the right, Delete, or the left pane's checkmark. Drag rows in the unfiltered playlist, focus a row and press Alt + Up or Down, or right-click to move it to the top or end.
 - Both mod searches match only the displayed mod name, ignoring case. Both panes show the estimated number of releases behind, including for disabled entries. **Group by RPK** groups by verified game packs, including DLC. Mods may appear in several groups. The count is unique mods.
 - **Rescan** reads installed files, local Steam records and Paradox playsets again. **Sync Steam** refreshes public metadata and patch history. The app never subscribes, unsubscribes, downloads mods or deletes their files. An old playlist can contain unavailable mods. Use its missing count to review them.
@@ -69,14 +81,34 @@ If a declared requirement is missing or matches multiple installed packages, the
 
 Close the Paradox launcher before launching and keep Steam running. **Launch game** backs up the existing Documents `content_load.json` in `data/backups`, substitutes only the enabled mod list and runs `AOW4.exe` from the game directory. The manager restores the original bytes after the game closes. If the manager is interrupted, restart it to recover from `data/session.json`. If another program changed the file meanwhile, the manager leaves that edit in place. Compare the saved backup manually if needed.
 
-**Binary test** splits enabled candidates and temporarily restores the requirements of each half, even if they are disabled or outside the playlist. **Trial details** lists candidates and restored requirements separately. The saved playlist stays unchanged.
+Check **Continue latest save** to launch directly into the game's last save using the Paradox launcher's `--continuelastsave` option. It applies to normal launches and test trials until you uncheck it or close the manager. Use a separate test save, since changing the active mods may prevent a save from loading.
 
-Exit the game after testing and choose **Worked** or **Failed**. Worked switches halves. Failed splits the failing candidates. Each answer starts the next trial automatically until one candidate remains and fails or the result is inconclusive. A failure with dependencies could come from any of those packages or their interaction. Use **End test** to stop and use a separate save during testing.
+### Binary test
+
+Click **Binary test** to start with the first half of the enabled mods in load order. Exit the game after each trial and choose **Worked** or **Failed**. On **Mod lists** the next trial starts automatically. On **Test grid** you can review the next group before launching.
+
+- **Default** tests the halves separately. **Worked** switches to the other half. **Failed** splits the failing half. If both halves work separately, the result is inconclusive.
+- **Keep passing mods enabled (cumulative)** checks for interactions across halves. **Worked** keeps the current group enabled and adds half the remaining candidates. With eight mods, successful trials load 4, then 6, then 7, then all 8. **Failed** keeps the last working group and splits only the new additions. If adding one mod triggers the failure, it may be interacting with a mod already enabled or with a requirement.
+
+Each trial temporarily loads required mods, even if disabled or outside the playlist. **Trial details** shows new candidates, mods kept enabled and restored requirements separately. Use **End test** to stop. The saved playlist stays unchanged.
+
+After closing the game, choose **Pause test** to play with the full enabled playlist. You can launch normally or continue your last save. Close the game and choose **Resume test** to return to the same trial, even after restarting the manager. Only report the result of the test launch. Playlist editing stays locked until the test ends.
+
+### Test grid
+
+The grid shows the current playlist in load order. Dimmed icons marked **Off** are disabled in the saved playlist. Hover over an icon for its name and status.
+
+- **Green** means the mod worked in a trial. **Red** marks candidates from a failed trial. A group failure can be due to an interaction, so the color is provisional.
+- **Yellow** marks the next selection or the current trial awaiting a result. In cumulative mode, the working group stays green. Untested mods have no tint.
+
+**Left-click** to include a mod and **right-click** to exclude it. You can include disabled mods temporarily. **Select enabled** starts from the full enabled playlist. **Clear** empties the selection and **Reset** restores the suggested trial. Required mods are included automatically.
+
+Choose **Test selection** to run a manual trial. If a trial is awaiting a result, report it first. Manual results appear in **Trial details** and update the grid. They leave any pending binary split intact. Choose **Launch trial** to run the suggested group. Ending the test clears the colors and history.
 
 ## Interpreting results
 
 - **Conflicts** groups selected mods by RPK. The reader uses the ACP override directory (field 38), follows each pack's entry records and compares the 64-bit target IDs in field 3. This avoids counting every embedded reference as an edit. It cross-checks IDs against installed RPKs for readable names. These binary layouts were inferred from local files and may change. Unverified IDs and file-only hooks are shown separately. A shared target cannot prove a property-level collision.
-- By default, **Outdated only** includes mods at least one Steam release or hotfix announcement behind. Click the footer to inspect the list. News titles are filtered to exclude previews and beta posts. Unannounced builds and unusual titles can be missed. Older mods can still work.
+- The updates-behind count includes all recognized Steam releases and hotfixes, including unnumbered patches. Click the footer to inspect the list. News titles are filtered to exclude previews and beta posts. Unannounced builds and unusual titles can be missed. Older mods can still work.
 - Subscription status comes from Steam's local Workshop manifest with launcher and disk fallbacks. It can lag the online account. Steam's [Workshop details API](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage) returns titles, creator IDs and timestamps. The [news API](https://partner.steamgames.com/doc/webapi/ISteamNews) supplies announcements. Results are cached in `data/steam.json`. Sync sends numeric Workshop IDs to Steam. Local mod names and files stay on this computer.
 - Uploader labels use a package author associated with the Steam creator or the numeric ID. Optionally, if the environment provides `STEAM_WEB_API_KEY`, sync also retrieves [Steam profile names](https://partner.steamgames.com/doc/webapi/ISteamUser). Local mod dates use file modification times.
 

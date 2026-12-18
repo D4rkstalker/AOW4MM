@@ -6,14 +6,17 @@ from PySide6.QtCore import QDate, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDateEdit, QDialog, QDialogButtonBox,
                                QFrame, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                               QSizePolicy, QSpinBox, QSplitter, QTextBrowser, QTreeWidget,
+                               QSizePolicy, QSpinBox, QSplitter, QTabWidget, QTextBrowser, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from manager import ROOT, EnableRequired, conflicts, outdated, subset, save, trial_order
+from manager import (ROOT, EnableRequired, conflicts, matches_update_filter, save,
+                     test_statuses, trial_order, trial_parts)
 from library import Library
 from folders import FolderDialog
+from playsets import Diverged
+from playlist_dialog import PlaylistDialog
 import steam
-from widgets import ModList, button, combo, label, line, stamp, theme, thumbnail
+from widgets import TEST_COLORS, ModGrid, ModList, button, combo, label, line, stamp, theme, thumbnail
 
 
 class Refresh(QThread):
@@ -70,6 +73,7 @@ class Window(QMainWindow):
         self.manager = manager
         self.prefs = manager.prefs
         self.worker = None
+        self.pending_sync = False
         self.colors = theme(self.prefs["dark"])
         self.setWindowTitle("Age of Wonders 4  ·  Mod Manager")
         self.setMinimumSize(1050, 650)
@@ -105,21 +109,28 @@ class Window(QMainWindow):
         self.new = button("+  New playlist",lambda: self.naming("new"))
         self.manage = button("Manage",self.manage_menu)
         self.test_button = button("Binary test",self.start_test)
+        self.continue_game = QCheckBox("Continue latest save")
+        self.continue_game.setToolTip("Load the last save on launch, including test trials. Use a separate test save.")
+        self.continue_game.toggled.connect(self.launch_label)
         self.launch = button("▶   Launch game",lambda:self.act("launch"),"launch")
-        line(main,label("Playlist","muted"),self.playlist,self.manage,self.new,None,self.test_button,self.launch)
+        line(main,label("Playlist","muted"),self.playlist,self.manage,self.new,None,
+             self.test_button,self.continue_game,self.launch)
         self.trial = QFrame()
         self.trial.setObjectName("panel")
         trial = QVBoxLayout(self.trial)
         self.question = label("")
         self.question.setWordWrap(True)
         self.trial_actions = {op:button(title, lambda op=op:self.act(op)) for op,title in
-                              [("pass","Worked"),("fail","Failed"),("trial","Retry"),("stop","End test")]}
+                              [("pass","Worked"),("fail","Failed"),("trial","Retry"),
+                               ("pause","Pause test"),("resume","Resume test"),("stop","End test")]}
         line(trial,(self.question,1),button("Trial details",self.history),*self.trial_actions.values())
         main.addWidget(self.trial)
         self.split = QSplitter()
         self.split.setChildrenCollapsible(False)
         self.split.setHandleWidth(16)
-        main.addWidget(self.split,1)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.split, "Mod lists")
+        main.addWidget(self.tabs,1)
         self.left = ModList(self)
         self.right = ModList(self,True)
         self.left.action.connect(self.mod_action)
@@ -127,6 +138,9 @@ class Window(QMainWindow):
         self.build_library()
         self.build_order()
         self.split.setSizes([690,640])
+        self.draft = None
+        self.build_grid()
+        self.tabs.currentChanged.connect(self.show_grid)
         self.status = label("Saved locally","muted")
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.patch_link = button("",self.patch_history,"ghost")
@@ -136,6 +150,109 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(1400)
+
+    def launch_label(self):
+        text = "▶   Continue game" if self.continue_game.isChecked() else "▶   Launch game"
+        self.launch.setText("Game running" if self.data["busy"] else text)
+
+    def build_grid(self):
+        panel = QFrame()
+        panel.setObjectName("panel")
+        self.tabs.addTab(panel, "Test grid")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 10, 14, 10)
+        self.grid = ModGrid(self)
+        self.grid.choose.connect(self.grid_choose)
+        self.grid_count = label("", "count")
+        self.grid_hint = label("", "muted")
+        self.grid_hint.setWordWrap(True)
+        self.grid_reset = button("Reset", lambda:self.grid_select(None), tip="Restore the suggested trial")
+        self.grid_clear = button("Clear", lambda:self.grid_select(set()))
+        self.grid_enabled = button("Select enabled", lambda:self.grid_select(set(self.data["enabled"])))
+        self.grid_launch = button("Test selection", self.launch_selection, "launch")
+        legend = []
+        for name, color in TEST_COLORS.items():
+            swatch = label("")
+            swatch.setFixedSize(13, 13)
+            swatch.setStyleSheet(f"background:{color};border-radius:2px")
+            legend.extend([swatch, label(name)])
+        line(layout, *legend, label("Untested · no tint", "muted"), None, self.grid_count,
+             self.grid_enabled, self.grid_clear, self.grid_reset, self.grid_launch)
+        line(layout, label("Left-click to include   ·   Right-click to exclude"), None, (self.grid_hint, 1))
+        self.grid_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(self.grid, 1)
+
+    def grid_choose(self, key, include):
+        if self.test and self.test.get("paused"):
+            return
+        if include and key in self.absent:
+            self.grid_hint.setText("Missing mod. Rescan or reinstall it first.")
+            return
+        kept, candidates = trial_parts(self.test)
+        draft = set(kept + candidates) if self.draft is None else self.draft.copy()
+        if include:
+            draft.add(key)
+        else:
+            draft.discard(key)
+        self.grid_select(draft)
+        if not include and self.grid.status.get(key) == "Next":
+            self.grid_hint.setText("This mod is required. Exclude the mod that needs it first.")
+
+    def grid_select(self, draft):
+        self.draft = draft
+        self.show_trial()
+        self.show_grid()
+
+    def launch_selection(self):
+        self.act("manual", ids=[key for key in self.ids if key in self.draft])
+
+    def show_grid(self):
+        if self.tabs.currentIndex() != 1:
+            return
+        t = self.test or {}
+        kept, candidates = trial_parts(self.test)
+        statuses = test_statuses(t)
+        roots = set(kept + candidates) if self.draft is None else self.draft
+        problem = ""
+        try:
+            actual = (t["actual"] if self.draft is None and t.get("launched") else
+                      trial_order(self.mods, self.ids, [k for k in self.ids if k in roots]))
+        except ValueError as exc:
+            actual = list(roots)
+            problem = str(exc)
+        required = set(actual) - roots
+        for key in actual:
+            if self.draft is None and (key in kept or (key in required and statuses.get(key) == "Worked")):
+                continue
+            statuses[key] = "Next"
+        self.grid.display(statuses, required)
+        count = f"{len(roots)} selected"
+        if required:
+            count += f" + {len(required)} required"
+        self.grid_count.setText(count)
+        paused = t.get("paused")
+        self.grid.setEnabled(not paused)
+        self.grid_enabled.setEnabled(not paused and bool(self.data["enabled"]))
+        self.grid_reset.setEnabled(not paused and self.draft is not None)
+        self.grid_clear.setEnabled(not paused and bool(roots))
+        self.grid_launch.setEnabled(bool(self.draft) and not (paused or t.get("launched") or
+                                    self.data["busy"] or problem or roots.intersection(self.absent)))
+        if paused:
+            hint = "Resume the test to change your selection."
+        elif roots.intersection(self.absent):
+            hint = "Exclude missing mods before testing."
+        elif problem:
+            hint = "Unresolved requirements. Hover here for details."
+        elif t.get("launched"):
+            hint = "Report the current result first. The next trial waits for review here."
+        elif self.draft is not None:
+            hint = "Manual trials leave the playlist and binary search unchanged."
+        elif candidates:
+            hint = "Launch the suggested trial above or edit the selection for a manual test."
+        else:
+            hint = "Dimmed mods are disabled in the playlist. You can still test them here."
+        self.grid_hint.setText(hint)
+        self.grid_hint.setToolTip(problem)
 
     def panel(self):
         frame = QFrame()
@@ -168,11 +285,14 @@ class Window(QMainWindow):
         self.rpk_filter = QCheckBox("Newer RPKs")
         self.rpk_filter.setToolTip("Only mods whose hooked game files were modified after the mod update")
         self.rpk_filter.toggled.connect(self.filter_library)
-        self.old = QCheckBox("Outdated")
-        self.old.setToolTip("Filter by release count or calendar cutoff")
-        self.old.toggled.connect(self.filter_library)
-        self.cutoff = button("", self.edit_cutoff, "ghost","Set the outdated threshold")
-        line(panel,self.hide,self.old,self.rpk_filter,None,self.cutoff,margin=15,gap=10)
+        self.update_filter = QCheckBox("Updates")
+        self.update_filter.setToolTip("Only show mods that meet the selected update cutoff")
+        self.update_filter.toggled.connect(self.filter_library)
+        self.update_filter.toggled.connect(lambda: self.note())
+        self.cutoff = button("", self.edit_cutoff, "ghost")
+        self.cutoff.setIcon(QIcon(str(ROOT / "ui/down.svg")))
+        self.cutoff.setLayoutDirection(Qt.RightToLeft)
+        line(panel,self.hide,self.rpk_filter,None,self.update_filter,self.cutoff,margin=15,gap=8)
         panel.addWidget(self.left,1)
 
     def build_order(self):
@@ -205,8 +325,14 @@ class Window(QMainWindow):
         d = self.data
         self.prefs = self.manager.prefs
         self.mods = d["mods"]
+        self.versions = steam.versioned_updates(d["patches"])
+        self.latest = self.versions[0] if self.versions else None
         self.test = d["test"]
         self.ids = d["lists"][d["current"]]
+        grid_playlist = (d["current"], tuple(self.ids))
+        if getattr(self, "grid_playlist", None) != grid_playlist:
+            self.draft = None
+        self.grid_playlist = grid_playlist
         self.positions = {key:i for i,key in enumerate(self.ids,1)}
         self.off = set(d["disabled"].get(d["current"],[]))
         self.groups = conflicts(self.mods,d["enabled"])
@@ -224,12 +350,13 @@ class Window(QMainWindow):
         self.clear.setEnabled(bool(self.ids) and not self.test)
         for w in [self.playlist,self.manage,self.new]:
             w.setEnabled(not self.test)
-        self.launch.setText("Game running" if d["busy"] else "▶   Launch game")
-        can_launch = not (d["busy"] or self.test or set(self.absent)-self.off)
+        self.launch_label()
+        can_launch = not (d["busy"] or set(self.absent)-self.off or (self.test and not self.test.get("paused")))
         self.launch.setEnabled(can_launch)
         self.launch.setToolTip("Disable or remove missing mods first" if set(self.absent)-self.off else "Launch enabled mods")
-        self.test_button.setEnabled(can_launch and bool(d["enabled"]))
+        self.test_button.setEnabled(can_launch and not self.test and bool(d["enabled"]))
         self.show_trial()
+        self.show_grid()
         self.patch_link.setText(f"Patch history   ·   {len(d['patches'])} releases")
         self.note()
         self.filter_library()
@@ -239,9 +366,14 @@ class Window(QMainWindow):
         d = self.data
         if self.worker:
             text = {"sync":"Contacting Steam…", "clone":"Copying to local mods…"}.get(self.worker.op, "Scanning files…")
+        elif not text and self.pending_sync:
+            text = "Playlist sync pending   ·   Manage → Sync playlists"
+        elif not text and self.update_filter.isChecked() and self.prefs["version"] == "latest" and not self.latest:
+            text = "Use Sync Steam to load versions for the Updates filter."
         elif not text and d["warnings"]:
             text = d["warnings"][0]
-        self.status.setText(text or d["message"] or f"Saved locally   ·   Steam sync   {stamp(d['checked'])}")
+        saved = "Saved to manager and launcher" if d["linked"] else "Saved locally · No launcher database"
+        self.status.setText(text or d["message"] or f"{saved}   ·   Steam sync   {stamp(d['checked'])}")
         self.status.setToolTip(text or "\n".join(d["warnings"]) or self.status.text())
 
     def filter_library(self):
@@ -249,14 +381,32 @@ class Window(QMainWindow):
         source = self.source.currentIndex()
         cutoff = self.prefs["cutoff"]
         n = self.prefs["threshold"]
-        self.cutoff.setText(f"Before {cutoff}  ▾" if cutoff else f"≥ {n} update{'s' if n != 1 else ''}  ▾")
+        version = self.prefs["version"]
+        if version:
+            release = self.latest if version == "latest" else version
+            if release:
+                text = "After " + release["label"]
+                tip = f"Updated after {release['label']} · {stamp(release['date'], True)} (local time)"
+                if version == "latest":
+                    tip += "\nFollows the latest numbered release."
+            else:
+                text = "After latest version"
+                tip = "Use Sync Steam to load game versions. No version cutoff is available yet."
+        elif cutoff:
+            text = f"After {cutoff}"
+            tip = "Updated on a later calendar day in local time"
+        else:
+            text = f"≤ {n} behind" if n else "0 behind"
+            tip = f"At most {n} game update{'s' if n != 1 else ''} behind"
+        self.cutoff.setText(text)
+        self.cutoff.setToolTip(tip)
         keys = []
         for key, m in self.mods.items():
             if self.prefs["hide"] and key in self.positions:
                 continue
             if self.rpk_filter.isChecked() and not m.get("stale"):
                 continue
-            if self.old.isChecked() and not outdated(m,self.prefs):
+            if self.update_filter.isChecked() and not matches_update_filter(m,self.prefs,self.latest):
                 continue
             if not (True, m.get("sub"), m.get("local"), not m.get("local") and not m.get("missing"))[source]:
                 continue
@@ -296,7 +446,7 @@ class Window(QMainWindow):
         self.prefs = self.manager.prefs
         self.dark.setText("Light theme" if self.prefs["dark"] else "Dark theme")
         self.colors = theme(self.prefs["dark"])
-        for tree in [self.left,self.right]:
+        for tree in [self.left,self.right,self.grid]:
             tree.viewport().update()
 
     def hide_changed(self):
@@ -305,35 +455,97 @@ class Window(QMainWindow):
         self.filter_library()
 
     def edit_cutoff(self):
-        dialog, layout = self.dialog("Outdated threshold",440,205)
-        mode = combo(["At least this many game updates behind","Last updated before this date"])
+        dialog, layout = self.dialog("Filter by mod updates",480,240)
+        mode = combo(["At most this many game updates behind", "Last updated after this date",
+                      "Last updated after a game version"])
+        version = self.prefs["version"]
+        releases = combo([])
+        releases.setObjectName("versionPicker")
+        releases.setMaxVisibleItems(12)
+        def describe(update):
+            return f"{update['label']}   ·   {stamp(update['date'])}"
+        releases.addItem("Latest version" + ("   ·   " + describe(self.latest) if self.latest else ""), "latest")
+        options = self.versions.copy()
+        if isinstance(version, dict) and version not in options:
+            options.insert(0, version)  # Keep pins even if Steam drops the announcement.
+        for update in options:
+            releases.addItem(describe(update), update)
+            if update == version:
+                releases.setCurrentIndex(releases.count()-1)
+        note = label("", "muted")
+        note.setWordWrap(True)
         count = QSpinBox()
-        count.setRange(1,999)
+        count.setRange(0,999)
         count.setValue(self.prefs["threshold"])
         date = QDateEdit()
         date.setDisplayFormat("dd MMM yyyy")
         date.setCalendarPopup(True)
         date.setDate(QDate.fromString(self.prefs["cutoff"],Qt.ISODate) if self.prefs["cutoff"] else QDate.currentDate())
-        def show_mode(i):
+        def show_mode():
+            i = mode.currentIndex()
             count.setVisible(i==0)
             date.setVisible(i==1)
-        layout.addWidget(mode)
-        layout.addWidget(count)
-        layout.addWidget(date)
+            releases.setVisible(i==2)
+            if i == 0:
+                text = "Includes mods exactly at the limit. Choose 0 for mods with no updates behind."
+            elif i == 1:
+                text = "Shows mods updated from the next calendar day onward, in local time."
+            else:
+                auto = releases.currentIndex() == 0
+                chosen = self.latest if auto else releases.currentData()
+                if chosen:
+                    text = f"Shows mods updated after {stamp(chosen['date'], True)} (local time). "
+                    text += "Follows new numbered releases after Sync Steam." if auto else "Stays on this version after Sync Steam."
+                else:
+                    text = "Use Sync Steam to load numbered updates. Until then, the version filter has no matches."
+            note.setText(text)
+        for field in (mode, count, date, releases, note):
+            layout.addWidget(field)
+        mode.setCurrentIndex(2 if version else int(bool(self.prefs["cutoff"])))
         mode.currentIndexChanged.connect(show_mode)
-        mode.setCurrentIndex(int(bool(self.prefs["cutoff"])))
-        show_mode(mode.currentIndex())
-        layout.addWidget(label("Applies to all playlists. Unknown dates are excluded.","muted"))
+        releases.currentIndexChanged.connect(show_mode)
+        show_mode()
         actions = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         actions.accepted.connect(dialog.accept)
         actions.rejected.connect(dialog.reject)
         layout.addWidget(actions)
         if dialog.exec():
-            self.manager.settings(threshold=count.value(),cutoff=date.date().toString(Qt.ISODate) if mode.currentIndex() else None)
+            self.manager.settings(threshold=count.value(),
+                                  cutoff=date.date().toString(Qt.ISODate) if mode.currentIndex()==1 else None,
+                                  version=releases.currentData() if mode.currentIndex()==2 else None)
             self.prefs = self.manager.prefs
             self.filter_library()
+            self.right.viewport().update()
+            self.note()
+
+    def check_playlists(self, manual=False):
+        try:
+            remote = self.manager.check_playlists()
+            self.pending_sync = remote is not None
+            if remote is not None:
+                dialog = PlaylistDialog(self.manager, remote, self)
+                try:
+                    if not dialog.exec():
+                        return
+                    self.manager.reconcile(remote, dialog.choices, dialog.active.currentData())
+                    self.pending_sync = False
+                finally:
+                    dialog.deleteLater()
+            elif manual:
+                QMessageBox.information(self, "Sync playlists",
+                    "Both copies match." if self.manager.linked else
+                    "No launcher database found. Open the Paradox launcher once to create it, then rescan.")
+        except (OSError, ValueError) as exc:
+            self.pending_sync = True
+            self.error(exc)
+        finally:
+            self.render()
 
     def act(self,op,**args):
+        if op in ("pass","fail") and (self.tabs.currentIndex()==1 or self.draft is not None):
+            args["review"] = True
+        if self.continue_game.isChecked():
+            args["continue_game"] = True
         request = dict(op=op,rev=self.data["rev"],**args)
         disabled = []
         try:
@@ -346,8 +558,15 @@ class Window(QMainWindow):
                 if not self.confirm("Enable required mods?",question):
                     return
                 disabled = self.manager.act(dict(request, approved=prompt.keys))
+        except Diverged:
+            self.check_playlists()
+            self.note("The last edit was not saved. Retry it after syncing playlists.")
+            return
         except Exception as exc:
             self.error(exc)
+        else:
+            if op in ("start","stop","manual","trial"):
+                self.draft = None
         if op in ("new","select","delete","copy","import"):
             self.find.clear()
             self.scope.setCurrentIndex(0)
@@ -378,6 +597,7 @@ class Window(QMainWindow):
         elif isinstance(result,Library):
             self.manager.lib = result
             thumbnail.cache_clear()
+            self.check_playlists()
         else:
             self.manager.cache = result
         self.render()
@@ -423,6 +643,7 @@ class Window(QMainWindow):
 
     def manage_menu(self):
         menu = QMenu(self)
+        menu.addAction("Sync playlists…").triggered.connect(lambda: self.check_playlists(manual=True))
         for text,op in [("Rename","rename"),("Duplicate","copy"),("Import Paradox playset…","import")]:
             item = menu.addAction(text)
             item.setEnabled(op!="import" or bool(self.data["imports"]))
@@ -431,7 +652,7 @@ class Window(QMainWindow):
         delete = menu.addAction("Delete playlist…")
         delete.setEnabled(len(self.data["lists"])>1)
         if menu.exec(self.manage.mapToGlobal(self.manage.rect().bottomLeft())) == delete:
-            if self.confirm("Delete playlist","Remove this playlist from the manager?"):
+            if self.confirm("Delete playlist","Remove this playlist from the manager and the Paradox launcher?" if self.manager.linked else "Remove this playlist from the manager?"):
                 self.act("delete")
         menu.deleteLater()
 
@@ -547,8 +768,7 @@ class Window(QMainWindow):
                 self.error(exc)
             else:
                 thumbnail.cache_clear()
-                self.render()
-                self.note("Folders saved and library rescanned")
+                self.check_playlists()
         dialog.deleteLater()
 
     def sources(self):
@@ -556,7 +776,7 @@ class Window(QMainWindow):
             ["Documents","Game installation","Steam Workshop"],self.data["paths"]))
         self.info("Data sources",text+f"\n\nSteam returned {self.data['count']} items at the last sync on {stamp(self.data['checked'])}."
                   "\nRescan reads installed files, Steam subscriptions and Paradox playsets. Sync Steam refreshes Workshop metadata and patch history."
-                  "\n\nClose the Paradox launcher before launching the game. Leave the manager open during play to restore content_load.json on exit."
+                  "\n\nClose the Paradox launcher before editing playlists or launching the game. Leave the manager open during play to restore content_load.json on exit."
                   "\n\n"+"\n".join(self.data["warnings"]))
 
     def patch_history(self):
@@ -680,50 +900,96 @@ class Window(QMainWindow):
         restored = [k for k in all_ids if k not in enabled]
         note = ("\n\nRequired mods currently off or outside this playlist will be enabled only for trials that need them.\n"
                 +self.names(restored)) if restored else ""
-        if self.confirm("Start binary test?",f"Test {len(first)} of {n} candidates first? "
-                        f"The first trial loads {len(actual)} mods including requirements.\n\n"
-                        "Each trial restores required packages automatically without editing the playlist. "
-                        "Exit the game and report the result to continue. Use a separate save."+note):
-            self.act("start")
+        if self.continue_game.isChecked():
+            note = "\n\nContinue latest save is on for test trials." + note
+        prompt = QMessageBox(QMessageBox.Question, "Start binary test?",
+                             f"Test {len(first)} of {n} candidates first? "
+                             f"The first trial loads {len(actual)} mods including requirements.",
+                             QMessageBox.Yes | QMessageBox.No, self)
+        prompt.setDefaultButton(QMessageBox.No)
+        prompt.setInformativeText(
+            "By default, Worked switches to the other half. To check for interactions, "
+            "keep passing mods enabled and add half of the remaining candidates each time.\n\n"
+            "Trials leave the playlist unchanged. Use a separate save and exit the game "
+            "before reporting the result." + note)
+        cumulative = QCheckBox("Keep passing mods enabled (cumulative)")
+        prompt.setCheckBox(cumulative)
+        if prompt.exec() == QMessageBox.Yes:
+            self.act("start", cumulative=cumulative.isChecked())
+        prompt.deleteLater()
 
     def show_trial(self):
         t = self.test
         self.trial.setVisible(bool(t))
         if not t:
             return
-        result = t.get("result")
+        result = t.get("result") if not t.get("manual") else None
         busy = self.data["busy"]
-        if result=="suspect":
-            with_deps = len(t["history"][-1]["ids"]) > 1
+        paused = t.get("paused")
+        kept, candidates = trial_parts(t)
+        if paused:
+            message = "Test paused   ·   Launch game uses the full enabled playlist."
+        elif self.draft is not None and not t["launched"]:
+            message = "Manual selection   ·   Use Test selection or Reset in Test grid."
+        elif result=="suspect" and t.get("kept"):
+            message = "Failed when added to the working group   ·   " + self.names(t["pool"])
+        elif result=="suspect":
+            failed = next(h for h in reversed(t["history"]) if not h.get("manual"))
+            with_deps = len(failed["ids"]) > 1
             message = ("Failed with dependencies   ·   " if with_deps else "Failed alone   ·   ")+self.names(t["pool"])
+        elif result=="passed":
+            message = "All enabled mods worked together."
+        elif result and t.get("cumulative"):
+            message = "Inconclusive. The earlier failure did not repeat."
         elif result:
             message = "Inconclusive. Check dependencies or interactions between halves."
+        elif not candidates:
+            message = "Manual test   ·   Select the next group in Test grid."
         else:
             question = "Exit the game to report the result" if busy else "Did it work?" if t["launched"] else "Ready to launch"
-            count = len(subset(t))
-            extra = len(t.get("actual",subset(t))) - count
+            count = len(candidates)
+            extra = len(t["actual"]) - count - len(kept) if "actual" in t else 0
             required = f" + {extra} required" if extra else ""
-            message = f"Trial {len(t['history'])+1}   ·   {count} of {len(t['pool'])} candidates{required}   ·   {question}"
+            selection = (f"Manual   ·   {count} selected" if t.get("manual") else
+                         f"Cumulative   ·   {len(kept)} kept + {count} new" if t.get("cumulative")
+                         else f"{count} of {len(t['pool'])} candidates")
+            message = f"Trial {len(t['history'])+1}   ·   {selection}{required}   ·   {question}"
         self.question.setText(message)
+        visible = {"stop", "resume" if paused else "pause"}
+        if not paused and candidates and (self.draft is None or t["launched"]):
+            visible.add("trial")
+            if t["launched"]:
+                visible.update(("pass", "fail"))
         for op,btn in self.trial_actions.items():
-            btn.setVisible(op=="stop" or (not result and (op=="trial" or t["launched"])))
+            btn.setVisible(op in visible)
             btn.setEnabled(not busy)
         self.trial_actions["trial"].setText("Retry" if t["launched"] else "Launch trial")
         self.trial_actions["stop"].setText("Finish" if result else "End test")
 
     def history(self):
         t = self.test
-        ids = t["pool"] if t.get("result") else subset(t)
-        lines = ["Remaining candidates" if t.get("result") else "Current trial",self.names(ids)]
-        def requirements(actual,candidates):
-            extra = [key for key in actual if key not in candidates]
+        lines = []
+        def details(trial, candidates, actual):
+            kept = trial.get("kept", [])
+            lines.append(("Added   ·   " if kept else "") + self.names(candidates))
+            if kept:
+                lines.append("Kept enabled   ·   " + self.names(kept))
+            selected = set(kept + candidates)
+            extra = [key for key in actual if key not in selected]
             if extra:
                 lines.append("Restored requirements   ·   " + self.names(extra))
-        if not t.get("result"):
-            requirements(t.get("actual",ids),ids)
+        kept, candidates = trial_parts(t)
+        if candidates:
+            lines.append("Manual trial" if t.get("manual") else "Current trial")
+            details(dict(kept=kept), candidates, t.get("actual", []))
+        elif t["pool"]:
+            lines.extend(["Remaining candidates", self.names(t["pool"])])
+        else:
+            lines.append(self.question.text())
         for i,h in enumerate(t["history"],1):
             candidates = h.get("candidates",h["ids"])
-            lines.extend(["",f"Trial {i}   ·   "+("Worked" if h["passed"] else "Failed"),self.names(candidates)])
-            requirements(h["ids"], candidates)
+            title = "Manual trial" if h.get("manual") else "Trial"
+            lines.extend(["",f"{title} {i}   ·   "+("Worked" if h["passed"] else "Failed")])
+            details(h, candidates, h["ids"])
         self.info("Temporary test playlist","\n".join(lines))
 

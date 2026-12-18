@@ -11,7 +11,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 try:
     from PySide6.QtCore import QPoint, Qt, QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QComboBox, QSpinBox
+    from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QSpinBox
     from desktop import Window
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":
@@ -125,16 +125,53 @@ class NativeTests(unittest.TestCase):
             error.assert_called_once()
         self.assertFalse(any("Workshop" in a.text() for a in self.w.menu("local:test").actions()))
 
+    def test_latest_and_pinned_cutoffs(self):
+        w = self.w
+        patches = [dict(title="Manta 1.2 Update", date=12), dict(title="Manta Update 1.1", date=11),
+                   dict(title="Minor Patch", date=18)]
+        w.manager.cache["patches"] = patches
+        w.render()
+        w.update_filter.click()
+        self.assertEqual(w.left.topLevelItemCount(), 1)
+        self.assertIn("After Manta 1.2", w.cutoff.text())
+        self.assertEqual(w.mods["3"]["behind"], 1)
+        patches.append(dict(title="Manta 1.3 Update", date=13))
+        w.render()
+        self.assertEqual(w.left.topLevelItemCount(), 0)
+        def pin():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QComboBox, "versionPicker").setCurrentIndex(3)
+            dialog.accept()
+        QTimer.singleShot(0, pin)
+        w.edit_cutoff()
+        self.assertEqual(w.left.topLevelItemCount(), 2)
+        self.assertEqual(Manager(*self.paths).prefs["version"], dict(label="Manta 1.1", date=11))
+        patches.clear()
+        w.render()
+        self.assertEqual(w.left.topLevelItemCount(), 2)
+        self.assertIn("Manta 1.1", w.cutoff.text())
+        def automatic():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QComboBox, "versionPicker").setCurrentIndex(0)
+            dialog.accept()
+        QTimer.singleShot(0, automatic)
+        w.edit_cutoff()
+        self.assertEqual(w.left.topLevelItemCount(), 0)
+        self.assertIn("Sync Steam", w.cutoff.toolTip())
+        self.assertEqual(Manager(*self.paths).prefs["version"], "latest")
+
     def test_threshold_and_menu(self):
         w = self.w
         def threshold():
             dialog = QApplication.activeModalWidget()
+            dialog.findChild(QComboBox).setCurrentIndex(0)
             dialog.findChild(QSpinBox).setValue(3)
             dialog.accept()
         QTimer.singleShot(0,threshold)
         w.edit_cutoff()
-        w.old.click()
-        self.assertEqual(w.left.topLevelItemCount(),2)
+        w.update_filter.click()
+        self.assertEqual(w.left.topLevelItemCount(),3)
+        self.assertIn("≤ 3 behind", w.cutoff.text())
         menu = w.menu("2")
         with patch.object(w.manager,"open_folder") as opened:
             menu.actions()[0].trigger()
@@ -148,8 +185,9 @@ class NativeTests(unittest.TestCase):
             dialog.accept()
         QTimer.singleShot(0,by_date)
         w.edit_cutoff()
-        self.assertEqual(w.left.topLevelItemCount(),4)
+        self.assertEqual(w.left.topLevelItemCount(),0)
         self.assertTrue(Manager(*self.paths).prefs["cutoff"])
+        self.assertIn("After ", w.cutoff.text())
 
     def test_grouping_and_dialogs(self):
         w = self.w
@@ -186,6 +224,104 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(set(w.data["enabled"]),set("1234"))
         w.mod_action("toggle","2")
         self.assertEqual(w.off,{"2","4"})
+
+    def test_binary_mode_selection(self):
+        w = self.w
+        defaults = []
+        def choose(cumulative):
+            prompt = QApplication.activeModalWidget()
+            defaults.append(prompt.checkBox().isChecked())
+            prompt.checkBox().setChecked(cumulative)
+            prompt.button(QMessageBox.Yes).click()
+
+        with patch.object(w.manager, "launch") as launch:
+            QTimer.singleShot(0, lambda:choose(True))
+            w.test_button.click()
+            launch.assert_called_with(["2"])
+            w.trial_actions["pass"].click()
+            launch.assert_called_with(["2","3"])
+            self.assertIn("1 kept + 1 new", w.question.text())
+            with patch.object(w, "info") as info:
+                w.history()
+                details = info.call_args.args[1]
+                self.assertIn("Kept enabled", details)
+                self.assertNotIn("Restored requirements", details)
+            w.trial_actions["fail"].click()
+            self.assertIn("working group", w.question.text())
+            w.trial_actions["stop"].click()
+            QTimer.singleShot(0, lambda:choose(False))
+            w.test_button.click()
+            w.trial_actions["pass"].click()
+            launch.assert_called_with(["3"])
+            self.assertEqual(defaults, [False, False])
+
+    def test_grid_manual_selection(self):
+        w = self.w
+        w.act("order", ids=list("2341"))
+        w.act("toggle", key="3")
+        w.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(w.grid.count(), 4)
+        self.assertEqual(w.grid.status, {})
+        self.assertIn("Disabled", w.grid.item(1).toolTip())
+        def click(row, button=Qt.LeftButton):
+            point = w.grid.visualItemRect(w.grid.item(row)).center()
+            QTest.mouseClick(w.grid.viewport(), button, Qt.NoModifier, point)
+            self.app.processEvents()
+
+        with patch.object(w.manager, "launch") as launch:
+            click(1)
+            click(0)
+            click(2)
+            click(0, Qt.RightButton)
+            self.assertEqual(w.grid.status, {"3":"Next","4":"Next"})
+            w.grid_launch.click()
+            launch.assert_called_once_with(["3","4"])
+            w.trial_actions["fail"].click()
+            self.assertEqual(w.grid.status, {"3":"Failed","4":"Failed"})
+            click(1)
+            w.grid_launch.click()
+            launch.assert_called_with(["3"])
+            w.trial_actions["pass"].click()
+            self.assertEqual(w.grid.status, {"3":"Worked","4":"Failed"})
+            self.assertEqual(w.data["enabled"], list("241"))
+            w.grid_enabled.click()
+            self.assertEqual(w.draft, set("241"))
+            w.grid_clear.click()
+            self.assertFalse(w.grid_launch.isEnabled())
+            w.trial_actions["stop"].click()
+            self.assertEqual(w.grid.status, {})
+
+    def test_grid_binary_pause_and_review(self):
+        w = self.w
+        w.act("order", ids=list("1234"))
+        w.tabs.setCurrentIndex(1)
+        with patch.object(w.manager, "launch") as launch:
+            w.act("start", cumulative=True)
+            self.assertEqual(w.grid.status, {"1":"Next","2":"Next"})
+            w.trial_actions["pause"].click()
+            self.assertTrue(w.launch.isEnabled())
+            self.assertFalse(w.grid.isEnabled())
+            self.assertTrue(w.trial_actions["pass"].isHidden())
+            w.continue_game.click()
+            w.launch.click()
+            launch.assert_called_with(list("1234"), continue_game=True)
+            w.trial_actions["resume"].click()
+            self.assertFalse(w.launch.isEnabled())
+            w.trial_actions["pass"].click()
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(w.grid.status, {"1":"Worked","2":"Worked","3":"Next"})
+            w.grid_choose("3", False)
+            w.grid_choose("4", True)
+            self.assertTrue(w.trial_actions["trial"].isHidden())
+            w.grid_launch.click()
+            launch.assert_called_with(list("124"), continue_game=True)
+            w.trial_actions["fail"].click()
+            self.assertEqual(w.grid.status["4"], "Failed")
+            w.trial_actions["trial"].click()
+            launch.assert_called_with(list("123"), continue_game=True)
+            w.trial_actions["fail"].click()
+            self.assertEqual(w.grid.status["3"], "Failed")
 
     def test_playlist_sort_is_visual_only(self):
         w = self.w

@@ -1,14 +1,14 @@
 """Read AoW4 package metadata, override records and Paradox playsets."""
 from collections import defaultdict
-from contextlib import closing
 from pathlib import Path
 import os
 import shutil
 import tempfile
 import json
 import re
-import sqlite3
 import struct
+
+import playsets
 
 
 def u32(data, pos):
@@ -158,35 +158,6 @@ def manifest(path):
     return stamps, subs if sep and subs else None
 
 
-def launcher(doc):
-    rows, lists, active, labels, disabled = {}, {}, None, {}, {}
-    path = doc / "launcher-v2.sqlite"
-    if not path.is_file():
-        return rows, lists, active, labels, disabled
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        ids = {}
-        for mid, sid, folder, title, status, stamp in db.execute(
-            "SELECT id,steamId,dirPath,displayName,status,timeUpdated FROM mods"
-        ):
-            if not sid and not folder:
-                continue
-            key = str(sid) if sid else "local:" + Path(folder).name.casefold()
-            ids[mid] = key
-            if title:
-                labels[key] = title
-            if status != "unsubscribed":
-                rows[key] = (title, stamp)
-        for pid, name, current in db.execute("SELECT id,name,isActive FROM playsets WHERE NOT isRemoved"):
-            if current:
-                active = name
-            flags = {ids[mid]: enabled for mid, enabled in db.execute(
-                "SELECT modId,enabled FROM playsets_mods WHERE playsetId=? ORDER BY position",
-                (pid,)) if mid in ids}
-            lists[name] = list(flags)
-            disabled[name] = [key for key, enabled in flags.items() if not enabled]
-    return rows, lists, active, labels, disabled
-
-
 def clone_local(source, mods, acp_name=None):
     """Copy a complete Workshop directory. Publish only after a successful copy."""
     def guard(path):
@@ -258,11 +229,14 @@ class Library:
         self.doc, self.game, self.workshop = doc, game, workshop
         self.mods, self.thumbs, self.names, self.warnings = {}, {}, {}, []
         self.rpk_times = {}
+        self.launcher_path = doc / "launcher-v2.sqlite"
+        self.launcher = None
         try:
-            rows, self.lists, self.active, self.labels, self.disabled = launcher(doc)
-        except sqlite3.Error as error:
-            self.warnings.append(f"Launcher import unavailable: {error}")
-            rows, self.lists, self.active, self.labels, self.disabled = {}, {}, None, {}, {}
+            self.launcher = playsets.read(self.launcher_path)
+        except ValueError as error:
+            self.warnings.append(f"Playlist sync unavailable. {error}")
+        rows = self.launcher.rows if self.launcher else {}
+        self.labels = self.launcher.labels if self.launcher else {}
         stamps, subscriptions = manifest(workshop.parent.parent / "appworkshop_1669000.acf")
         if subscriptions is None:
             self.warnings.append("Steam subscription flags unavailable. Using launcher or disk records.")

@@ -4,9 +4,9 @@ from functools import lru_cache
 
 from PySide6.QtCore import Qt, QRect, QSize, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPainterPath, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QPushButton, QStyle, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem)
-from manager import ROOT, outdated
+from manager import ROOT, matches_update_filter
 
 KEY = Qt.ItemDataRole.UserRole
 LEFT = Qt.AlignLeft | Qt.AlignVCenter
@@ -82,6 +82,10 @@ def theme(dark):
     #brand {{font: 23px Georgia; color:white}}
     #tag {{font: 600 11px 'Segoe UI';letter-spacing:2px;color:#e9c995}}
     #panel {{background:{paper};border:1px solid {border};border-radius:11px}}
+    QTabWidget::pane {{border:0;padding-top:6px}}
+    QTabBar::tab {{padding:7px 18px;color:{muted};font-weight:600;border-bottom:2px solid {border}}}
+    QTabBar::tab:selected {{color:{accent};border-bottom:2px solid {accent}}}
+    QTabBar::tab:hover {{background:{hover}}}
     QLabel#title {{font: 21px Georgia}}
     QLabel#muted {{color:{muted};font-size:12px}}
     QLabel#count {{color:{accent};background:{soft};border-radius:6px;font-weight:600;padding:3px 8px}}
@@ -138,6 +142,105 @@ def thumbnail(path):
     return QIcon(str(ROOT / "ui/crest.svg")).pixmap(88, 88)
 
 
+TEST_COLORS = {"Worked":"#26b96f", "Failed":"#e64b50", "Next":"#f3c528"}
+
+
+class Tiles(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return QSize(96, 96)
+
+    def paint(self, painter, opt, index):
+        grid = self.parent()
+        owner = grid.owner
+        key = index.data(KEY)
+        color = TEST_COLORS.get(grid.status.get(key))
+        tile = opt.rect.adjusted(4, 4, -4, -4)
+        painter.save()
+        painter.setClipRect(opt.rect)
+        painter.fillRect(tile, owner.colors[0])
+        off = key in owner.off
+        if off:
+            painter.setOpacity(0.45)
+        painter.drawPixmap(tile, thumbnail(owner.manager.lib.thumbs.get(key)))
+        painter.setOpacity(1)
+        if color:
+            tint = QColor(color)
+            tint.setAlpha(72)
+            painter.fillRect(tile, tint)
+            painter.setPen(QPen(QColor(color), 4))
+            painter.drawRect(tile.adjusted(2, 2, -2, -2))
+        if opt.state & (QStyle.State_MouseOver | QStyle.State_HasFocus):
+            painter.setPen(QPen(owner.colors[1], 1))
+            painter.drawRect(tile.adjusted(-2, -2, 2, 2))
+        tag = str(owner.positions[key])
+        if owner.mod(key).get("missing"):
+            tag += "  Missing"
+        elif off:
+            tag += "  Off"
+        painter.setFont(QFont("Segoe UI", 8, QFont.DemiBold))
+        badge = QRect(tile.x()+5, tile.bottom()-21, painter.fontMetrics().horizontalAdvance(tag)+10, 17)
+        painter.fillRect(badge, QColor(12, 24, 27, 210))
+        painter.setPen(Qt.white)
+        painter.drawText(badge, CENTER, tag)
+        painter.restore()
+
+
+class ModGrid(QListWidget):
+    choose = Signal(str, bool)
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.ids = []
+        self.status = {}
+        self.setViewMode(QListWidget.IconMode)
+        self.setMovement(QListWidget.Static)
+        self.setResizeMode(QListWidget.Adjust)
+        self.setGridSize(QSize(96, 96))
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setMouseTracking(True)
+        self.setItemDelegate(Tiles(self))
+        self.setAccessibleName("Playlist test grid")
+
+    def display(self, status, required):
+        owner = self.owner
+        if self.ids != owner.ids:
+            self.clear()
+            self.ids = owner.ids.copy()
+            for key in self.ids:
+                item = QListWidgetItem()
+                item.setData(KEY, key)
+                self.addItem(item)
+        self.status = status
+        for i, key in enumerate(self.ids):
+            mod = owner.mod(key)
+            state = "Missing" if mod.get("missing") else "Disabled" if key in owner.off else "Enabled"
+            text = f"{i+1}. {mod['name']}\n{state}   ·   {status.get(key, 'Untested')}"
+            if key in required:
+                text += "\nRequired by the selection"
+            item = self.item(i)
+            item.setToolTip(text)
+            item.setData(Qt.AccessibleTextRole, text)
+        self.viewport().update()
+
+    def mousePressEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        if item and event.button() in (Qt.LeftButton, Qt.RightButton):
+            self.setCurrentItem(item)
+            self.choose.emit(item.data(KEY), event.button() == Qt.LeftButton)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if self.currentItem() and event.key() in (Qt.Key_Space, Qt.Key_Delete):
+            self.choose.emit(self.currentItem().data(KEY), event.key() == Qt.Key_Space)
+            return
+        super().keyPressEvent(event)
+
+
 class Rows(QStyledItemDelegate):
     def __init__(self, tree):
         super().__init__(tree)
@@ -192,7 +295,7 @@ class Rows(QStyledItemDelegate):
         x += 54
         behind = mod.get("behind")
         status = f"{behind} behind" if behind is not None else "Unknown"
-        color = amber if outdated(mod, owner.manager.prefs) else muted
+        color = amber if matches_update_filter(mod, owner.manager.prefs, owner.latest) is False else muted
         detail = ""
         if right:
             if disabled:
