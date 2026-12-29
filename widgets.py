@@ -1,11 +1,11 @@
 """Shared native controls and rendering for both mod lists."""
-from datetime import datetime
 from functools import lru_cache
 
-from PySide6.QtCore import Qt, QRect, QSize, Signal
+from PySide6.QtCore import QDateTime, QLocale, QRect, QSignalBlocker, QSize, Qt, QTranslator, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QPushButton, QStyle, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem)
+from i18n import LEGACY, languages, select_language, tr
 from manager import ROOT, matches_update_filter
 
 KEY = Qt.ItemDataRole.UserRole
@@ -13,9 +13,33 @@ LEFT = Qt.AlignLeft | Qt.AlignVCenter
 CENTER = Qt.AlignCenter
 
 
+class StandardTranslator(QTranslator):
+    """Route Qt's standard buttons and editing menus through the same catalog."""
+    buttons = {"OK": "qt.ok", "Save": "qt.save", "Cancel": "common.cancel",
+               "&Yes": "qt.yes", "&No": "qt.no", "Close": "common.close"}
+    editing = {"&Undo": "qt.undo", "&Redo": "qt.redo", "Cu&t": "qt.cut",
+               "&Copy": "qt.copy", "&Paste": "qt.paste", "Delete": "qt.delete",
+               "Copy &Link Location": "qt.copy_link", "Select All": "qt.select_all",
+               "&Select All": "qt.spin_select_all", "&Step up": "qt.step_up", "Step &down": "qt.step_down"}
+
+    def isEmpty(self):
+        return False
+
+    def translate(self, context, sourceText, disambiguation=None, n=-1):
+        if context == "QPlatformTheme":
+            key = self.buttons.get(sourceText)
+        elif context in ("QLineEdit", "QWidgetTextControl", "QAbstractSpinBox"):
+            key = self.editing.get(sourceText)
+        else:
+            return None
+        return tr(key) if key else None
+
+
 def stamp(ts, exact=False):
-    fmt = "%d %b %Y %H:%M:%S" if exact else "%d %b %Y"
-    return datetime.fromtimestamp(ts).strftime(fmt).lstrip("0") if ts else "Unknown date"
+    if not ts:
+        return tr("date.unknown")
+    fmt = tr("date.exact" if exact else "date.short")
+    return QLocale(tr("date.locale")).toString(QDateTime.fromSecsSinceEpoch(int(ts)), fmt)
 
 
 def label(text, name=""):
@@ -42,6 +66,42 @@ def combo(items):
     widget = QComboBox()
     widget.addItems(items)
     return widget
+
+
+class LanguagePicker(QComboBox):
+    """Refresh on open, including when the locales folder was just created."""
+    catalogChanged = Signal()
+
+    def __init__(self, root, code):
+        super().__init__()
+        self.root = root
+        self.setObjectName("language")
+        self.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.setMinimumWidth(104)
+        self.setMaximumWidth(180)
+        self.refresh(code)
+        # Apply before startup dialogs or the manager create translated text.
+        self.apply()
+
+    def apply(self):
+        select_language(self.catalogs, self.currentData())
+        QApplication.setApplicationName(tr("app.name"))
+
+    def refresh(self, code):
+        self.catalogs = languages(self.root)
+        with QSignalBlocker(self):
+            self.clear()
+            for identifier, catalog in self.catalogs.items():
+                self.addItem(catalog["language.name"], identifier)
+            self.setCurrentIndex(max(0, self.findData(LEGACY if code is None else code)))
+
+    def showPopup(self):
+        code = self.currentData()
+        previous = self.catalogs[code]
+        self.refresh(code)
+        if self.catalogs.get(code) != previous:
+            self.catalogChanged.emit()
+        super().showPopup()
 
 
 def line(layout, *items, margin=0, gap=9):
@@ -105,8 +165,8 @@ def theme(dark):
     QPushButton#ghost:hover {{background:{soft}}}
     QPushButton#warn,QLabel#warn {{background:{warm};color:{amber};border:0;padding:4px 10px;border-radius:6px}}
     QPushButton#warn:hover {{border:1px solid {amber};padding:3px 9px}}
-    #banner QPushButton {{background:#214d44;color:white;border-color:#467167}}
-    #banner QPushButton:hover {{background:#326456}}
+    #banner QPushButton,QComboBox#language {{background:#214d44;color:white;border-color:#467167}}
+    #banner QPushButton:hover,QComboBox#language:hover {{background:#326456}}
     QPushButton:disabled,QPushButton#launch:disabled,QComboBox:disabled {{color:{muted}; background:{border}}}
     QTreeWidget,QTextBrowser,QListView {{background:{paper};border:1px solid {border};border-radius:6px;outline:0}}
     QTreeWidget#mods {{border:0;border-radius:0;border-top:1px solid {border}}}
@@ -143,6 +203,11 @@ def thumbnail(path):
 
 
 TEST_COLORS = {"Worked":"#26b96f", "Failed":"#e64b50", "Next":"#f3c528"}
+TEST_LABELS = {"Worked": "test.worked", "Failed": "test.failed", "Next": "test.next"}
+
+
+def test_label(status):
+    return tr(TEST_LABELS.get(status, "test.untested"))
 
 
 class Tiles(QStyledItemDelegate):
@@ -174,9 +239,9 @@ class Tiles(QStyledItemDelegate):
             painter.drawRect(tile.adjusted(-2, -2, 2, 2))
         tag = str(owner.positions[key])
         if owner.mod(key).get("missing"):
-            tag += "  Missing"
+            tag = tr("grid.badge_missing", position=tag)
         elif off:
-            tag += "  Off"
+            tag = tr("grid.badge_off", position=tag)
         painter.setFont(QFont("Segoe UI", 8, QFont.DemiBold))
         badge = QRect(tile.x()+5, tile.bottom()-21, painter.fontMetrics().horizontalAdvance(tag)+10, 17)
         painter.fillRect(badge, QColor(12, 24, 27, 210))
@@ -202,7 +267,7 @@ class ModGrid(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setMouseTracking(True)
         self.setItemDelegate(Tiles(self))
-        self.setAccessibleName("Playlist test grid")
+        self.setAccessibleName(tr("grid.accessible"))
 
     def display(self, status, required):
         owner = self.owner
@@ -216,10 +281,11 @@ class ModGrid(QListWidget):
         self.status = status
         for i, key in enumerate(self.ids):
             mod = owner.mod(key)
-            state = "Missing" if mod.get("missing") else "Disabled" if key in owner.off else "Enabled"
-            text = f"{i+1}. {mod['name']}\n{state}   ·   {status.get(key, 'Untested')}"
+            state = tr("mod.missing" if mod.get("missing") else
+                       "mod.disabled" if key in owner.off else "mod.enabled")
+            text = tr("grid.tooltip", position=i+1, name=mod['name'], state=state, result=test_label(status.get(key)))
             if key in required:
-                text += "\nRequired by the selection"
+                text += "\n" + tr("grid.required")
             item = self.item(i)
             item.setToolTip(text)
             item.setData(Qt.AccessibleTextRole, text)
@@ -294,21 +360,21 @@ class Rows(QStyledItemDelegate):
         painter.restore()
         x += 54
         behind = mod.get("behind")
-        status = f"{behind} behind" if behind is not None else "Unknown"
+        status = tr("mod.behind", count=behind) if behind is not None else tr("common.unknown")
         color = amber if matches_update_filter(mod, owner.manager.prefs, owner.latest) is False else muted
         detail = ""
         if right:
             if disabled:
-                detail = "Disabled"
+                detail = tr("mod.disabled")
             elif key in owner.hits:
-                detail = f"{owner.hits[key]} shared"
+                detail = tr("mod.shared", count=owner.hits[key])
             stop = end-84
         else:
             stop = end-49
             if disabled:
-                detail = "Disabled"
+                detail = tr("mod.disabled")
         check = mod.get("hook_status")
-        hook_text = mod.get("hook_label", "RPK dates unknown")
+        hook_text = mod.get("hook_label", tr("hooks.unknown"))
         label_box = QRect(stop-135, y+32, 135, 22)
         painter.setPen(Qt.NoPen)
         painter.setBrush(warm if check == "stale" else soft if check == "current" else Qt.NoBrush)
@@ -316,13 +382,14 @@ class Rows(QStyledItemDelegate):
         text(label_box,hook_text,amber if check == "stale" else accent if check == "current" else muted,12,True,CENTER)
         text(QRect(stop-135,y+9,135,21),status,color,12,False,CENTER)
         stop -= 142
-        info = ("Local  ·  " if mod.get("local") else "") + mod.get("uploader","") + "  ·  " + stamp(mod.get("updated"))
+        info = tr("mod.local_info" if mod.get("local") else "mod.info",
+                  uploader=mod.get("uploader",""), date=stamp(mod.get("updated")))
         text(QRect(x,y+10,stop-x,22), mod["name"], muted if disabled and right else ink, 14, True)
         if detail:
             detail_width = 59
             text(QRect(x,y+33,detail_width,20), detail, muted if disabled else amber,12,True)
             x += detail_width
-        text(QRect(x,y+33,stop-x,20), "Missing on disk" if missing else info, amber if missing else muted)
+        text(QRect(x,y+33,stop-x,20), tr("mod.missing_disk") if missing else info, amber if missing else muted)
         if right:
             cx = end-64
             painter.setPen(QPen(muted, 1.5) if disabled else Qt.NoPen)
@@ -374,7 +441,7 @@ class ModList(QTreeWidget):
         for group, ids in groups.items():
             parent = self
             if group:
-                parent = QTreeWidgetItem(self, [f"{group}   ·   {len(ids)}"])
+                parent = QTreeWidgetItem(self, [tr("library.group_count", group=group, count=len(ids))])
                 parent.setData(0, KEY+1, group)
                 parent.setExpanded(group in expanded)
             for key in ids:
@@ -401,9 +468,9 @@ class ModList(QTreeWidget):
         item = self.itemAt(point)
         if item and (key := item.data(0, KEY)):
             op = self.zone(point)
-            item.setToolTip(0, {"remove":"Remove from playlist", "toggle":"Enable or disable",
-                                "add":"Remove from playlist" if key in self.owner.positions else "Add to playlist",
-                                "details":item.text(0) + "\nDouble-click for details · Right-click for options"}[op])
+            item.setToolTip(0, {"remove":tr("mod.remove"), "toggle":tr("mod.toggle"),
+                                "add":tr("mod.remove") if key in self.owner.positions else tr("mod.add"),
+                                "details":tr("mod.tooltip", name=item.text(0))}[op])
             self.viewport().setCursor(Qt.PointingHandCursor if op != "details" else Qt.ArrowCursor)
 
     def mousePressEvent(self, event):

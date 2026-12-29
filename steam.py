@@ -6,6 +6,7 @@ import re
 import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from i18n import tr
 
 API = "https://api.steampowered.com/"
 NEWS = "ISteamNews/GetNewsForApp/v2/?appid=1669000&count=500&maxlength=100&feeds=steam_community_announcements"
@@ -56,11 +57,11 @@ def refresh(ids, previous):
         releases = {i["gid"]: dict(title=i["title"], date=int(i["date"]))
                     for i in news if released(i["title"])}
         if not releases:
-            raise ValueError("No releases found")
+            raise ValueError(tr("steam.no_releases"))
         cache["patches"] = sorted(releases.values(), key=lambda p: -p["date"])
         cache["newsTime"] = now
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        warnings.append(f"Steam news unavailable ({type(exc).__name__}). Keeping cached dates.")
+        warnings.append(["steam.news_error", {"error": type(exc).__name__}])
     count = 0
     ids = [sid for sid in ids if sid.isdecimal()]
     for i in range(0, len(ids), 50):
@@ -76,10 +77,10 @@ def refresh(ids, previous):
                                       updated=int(r["time_updated"]), checked=now)
                     count += 1
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            warnings.append(f"Workshop unavailable ({type(exc).__name__}). Keeping cached details.")
+            warnings.append(["steam.workshop_error", {"error": type(exc).__name__}])
             break
     if count < len(ids):
-        warnings.append(f"Steam returned details for {count} of {len(ids)} items.")
+        warnings.append(["steam.partial", {"count": count, "total": len(ids)}])
     key = os.getenv("STEAM_WEB_API_KEY")
     if key:
         creators = sorted({items[sid]["creator"] for sid in ids if sid in items})
@@ -90,12 +91,18 @@ def refresh(ids, previous):
                 for profile in result["response"]["players"]:
                     cache.setdefault("profiles", {})[str(profile["steamid"])] = profile["personaname"]
             except (OSError, ValueError, KeyError, TypeError):
-                warnings.append("Steam profile names unavailable. Using package authors or IDs.")
+                warnings.append(["steam.profile_error", {}])
                 break
     cache["warnings"] = warnings
     cache["checked"] = now
     cache["count"] = count
     return cache
+
+
+def warning_messages(cache):
+    # Older caches stored English strings. A sync replaces them with keyed messages.
+    return [item if isinstance(item, str) else tr(item[0], **item[1])
+            for item in cache.get("warnings", [])]
 
 
 def check_hooks(mod, rpk_times):
@@ -105,16 +112,16 @@ def check_hooks(mod, rpk_times):
     stale = [pack for pack in hooks if when and rpk_times.get(pack, 0) > when]
     unknown = [pack for pack in hooks if not when or not rpk_times.get(pack)]
     if stale:
-        label = f"{len(stale)} outdated RPK hook" + ("s" if len(stale) != 1 else "")
+        label = tr("hooks.outdated_one" if len(stale) == 1 else "hooks.outdated_many", count=len(stale))
         status = "stale"
     elif unknown or mod.get("partial") or mod.get("missing"):
-        label, status = "RPK dates unknown", "unknown"
+        label, status = tr("hooks.unknown"), "unknown"
     elif not hooks:
-        label, status = "No RPK hooks", "none"
+        label, status = tr("hooks.none"), "none"
     elif mod.get("behind"):
-        label, status = "No outdated patches", "current"
+        label, status = tr("hooks.current"), "current"
     else:
-        label, status = "0 outdated RPK hooks", "current"
+        label, status = tr("hooks.zero"), "current"
     mod.update(stale=stale, unknown_hooks=unknown, hook_label=label, hook_status=status)
 
 
@@ -133,15 +140,15 @@ def enrich(mods, cache, rpk_times=None):
         uploader = cache.get("profiles", {}).get(creator) or aliases.get(creator) or mod.get("author")
         stamp = record.get("updated", 0)
         installed = mod["updated"]
-        source = "Local files" if mod.get("local") else "Steam manifest / launcher"
+        source = tr("source.local") if mod.get("local") else tr("source.manifest")
         if mod.get("clone_date"):
-            source = "Workshop date at cloning"
+            source = tr("source.clone")
         if stamp and stamp >= installed:
-            source = "Steam Workshop"
+            source = tr("steam.workshop")
         date = max(stamp, installed)
         behind = sum(p["date"] > date for p in patches) if patches and date else None
         result[key] = dict(mod, name=record.get("title") or mod["name"],
-                           uploader=uploader or creator or "Unknown", creator=creator, updated=date,
+                           uploader=uploader or creator or tr("common.unknown"), creator=creator, updated=date,
                            installed=installed or stamp, source=source, behind=behind,
                            pending=bool(installed and stamp > installed))
         check_hooks(result[key], rpk_times or {})

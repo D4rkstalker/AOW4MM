@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 
+from i18n import Message, tr
 from library import Library, clone_local, resolve_packages
 import steam
 import locations
@@ -80,7 +81,7 @@ class EnableRequired(Exception):
     """An edit needs consent. No playlist changes have been applied yet."""
     def __init__(self, keys):
         self.keys = tuple(keys)
-        super().__init__("Required mods need to be enabled.")
+        super().__init__(tr("dependencies.enable"))
 
 
 def dependencies(mods, roots):
@@ -93,7 +94,7 @@ def dependencies(mods, roots):
         seen.add(key)
         mod = mods.get(key, {})
         for issue in mod.get("issues", []):
-            problems.append(f"{mod['name']} requires {issue}")
+            problems.append(tr("dependencies.requires", mod=mod['name'], issue=issue))
         for base in mod.get("deps", []):
             visit(base)
         ordered.append(key)
@@ -101,8 +102,7 @@ def dependencies(mods, roots):
     for key in roots:
         visit(key)
     if problems:
-        raise ValueError("Unresolved ACP dependencies. Install the required packages or resolve "
-                         "duplicate copies, then rescan.\n\n" + "\n".join(problems))
+        raise ValueError(tr("dependencies.unresolved", problems="\n".join(problems)))
     return ordered
 
 
@@ -177,10 +177,10 @@ def test_statuses(test):
 
 def answer(test, passed):
     if not test["launched"] or test.get("paused"):
-        raise ValueError("Launch this trial before recording its result.")
+        raise ValueError(tr("test.launch_first"))
     kept, trial = trial_parts(test)
     if not trial:
-        raise ValueError("No active trial.")
+        raise ValueError(tr("test.none"))
     # Restored prerequisites are part of the run, not the next split.
     actual = test.pop("actual", kept + trial)
     record = dict(ids=actual, candidates=trial, kept=kept, passed=passed)
@@ -226,7 +226,7 @@ class GameSession:
         record = load(self.journal, None)
         if record and record.get("target") and Path(record["target"]) != self.target:
             previous = Path(record["target"]).parent
-            raise locations.FolderError(f"A previous game session needs recovery. Select its Game Documents folder first.\n{previous}")
+            raise locations.FolderError(tr("session.recover", path=previous))
         return record
 
     def restore(self):
@@ -241,9 +241,9 @@ class GameSession:
                     self.target.unlink()
                 else:
                     atomic(self.target, original)
-                self.message = "Restored the original game load order."
+                self.message = Message("session.restored")
             else:
-                self.message = "Another program changed content_load.json. Kept its changes. Original backup in data/backups."
+                self.message = Message("session.external_change")
         self.journal.unlink()
         self.proc = None
 
@@ -258,15 +258,15 @@ class GameSession:
 
     def launch(self, paths, continue_game=False):
         if self.busy() or game_running():
-            raise ValueError("Close Age of Wonders 4 before launching again.")
+            raise ValueError(tr("launch.already_running"))
         if not self.exe.is_file():
-            raise ValueError(f"Game not found at {self.exe}")
+            raise ValueError(tr("launch.game_missing", path=self.exe))
         if not locations.valid_documents(self.target.parent):
-            raise ValueError("Game Documents is no longer valid. Check the path in Folders before launching.")
+            raise ValueError(tr("launch.invalid_documents"))
         original = self.target.read_bytes() if self.target.exists() else None
         config = json.loads(original) if original is not None else {}
         if not isinstance(config, dict):
-            raise ValueError("Unexpected content_load.json format")
+            raise ValueError(tr("launch.invalid_config"))
         config.setdefault("disabledDLC", [])
         config.setdefault("enabledUGC", [])
         config["enabledMods"] = [{"path": path} for path in paths]
@@ -303,14 +303,14 @@ class Manager:
         if doc is None and game is None and workshop is None:
             doc, game, workshop = locations.configured(data)
         elif None in (doc, game, workshop):
-            raise ValueError("Specify all three directories together.")
+            raise ValueError(tr("folders.all_required"))
         self.paths = doc, game, workshop
         self.session = GameSession(doc, game, data)
         self.session.check_target()
         try:
             self.lib = Library(*self.paths)
         except OSError as exc:
-            raise locations.FolderError(f"Cannot scan game folders. {exc}") from exc
+            raise locations.FolderError(tr("folders.scan_error", error=exc)) from exc
         self.rev = time.time_ns() // 1000000
         self.state = load(self.file, None)
         self.linked = self.lib.launcher_path.is_file()
@@ -321,7 +321,8 @@ class Manager:
                 self.state["current"] = self.state["current"] or next(iter(self.state["lists"]))
                 self.state["test"] = None
             else:
-                self.state = dict(lists={"My playlist": []}, current="My playlist", test=None, disabled={})
+                name = tr("playlist.default")
+                self.state = dict(lists={name: []}, current=name, test=None, disabled={})
             save(self.file, self.state)
         self.state.setdefault("disabled", {})
         self.saved = deepcopy(self.state)
@@ -329,7 +330,7 @@ class Manager:
 
     def change_folders(self, manual):
         if self.session.busy() or self.state["test"]:
-            raise ValueError("Finish the game or binary test before changing folders.")
+            raise ValueError(tr("folders.busy"))
         paths = locations.resolve(locations.discover(), manual)
         errors = locations.problems(paths, manual)
         if errors:
@@ -346,7 +347,7 @@ class Manager:
         launcher = playsets.read(self.lib.launcher_path)
         if launcher is None:
             if self.linked:
-                raise ValueError("The launcher database disappeared. Check Game Documents in Folders.")
+                raise ValueError(tr("sync.database_disappeared"))
             return None
         self.linked = True
         self.lib.launcher = launcher
@@ -360,7 +361,7 @@ class Manager:
         merged = deepcopy(self.saved)
         for name in playsets.differences(self.saved, remote):
             if choices.get(name) not in ("manager", "launcher"):
-                raise ValueError("Choose a source for each playlist.")
+                raise ValueError(tr("sync.choose_sources"))
             if choices[name] == "launcher":
                 if name in remote["lists"]:
                     for field in ("lists", "disabled"):
@@ -369,7 +370,7 @@ class Manager:
                     merged["lists"].pop(name)
                     merged["disabled"].pop(name, None)
         if active not in merged["lists"]:
-            raise ValueError("Keep at least one playlist and choose an active playlist.")
+            raise ValueError(tr("sync.keep_active"))
         merged["current"] = active
         if active != self.saved["current"] or playsets.entries(merged, active) != playsets.entries(self.saved, active):
             merged["test"] = None
@@ -383,7 +384,7 @@ class Manager:
         if prefs["version"]:
             prefs["cutoff"] = None
         if not 0 <= prefs["threshold"] <= 999:
-            raise ValueError("Choose between 0 and 999 updates.")
+            raise ValueError(tr("updates.invalid_limit"))
         if prefs["cutoff"]:
             date.fromisoformat(prefs["cutoff"])
         save(self.settings_file, prefs)
@@ -398,17 +399,17 @@ class Manager:
         """Run on the refresh worker. The caller installs the rescanned library."""
         mod = self.lib.mods.get(key)
         if not key.isdecimal() or not mod or mod.get("local") or mod.get("missing"):
-            raise ValueError("Only downloaded Workshop mods can be cloned.")
+            raise ValueError(tr("clone.download_required"))
         doc, game, workshop = self.paths
         source = Path(mod["path"])
         if source != workshop / key or not locations.valid_documents(doc):
-            raise ValueError("Check the game and Workshop folders before cloning.")
+            raise ValueError(tr("clone.check_paths"))
         records = load(self.clone_file, {})
         target = clone_local(source, doc / "mods", acp_name)
         library = Library(doc, game, workshop)
         local_key = "local:" + target.name.casefold()
         if local_key not in library.mods:
-            raise ValueError(f"Copied to {target}, but the rescan failed. Check Sources.")
+            raise ValueError(tr("clone.rescan_failed", path=target))
         # Preserve the source release date rather than Steam's download time.
         # Local edits subsequently use the most recent file modification.
         records[local_key] = dict(source=key, path=str(target), modified=library.mods[local_key]["updated"],
@@ -433,11 +434,11 @@ class Manager:
     def open_folder(self, key):
         folder = self.lib.mods.get(key, {}).get("path")
         if not folder or not Path(folder).is_dir():
-            raise ValueError("This mod folder is missing. Rescan your library.")
+            raise ValueError(tr("mod.folder_missing"))
         os.startfile(str(Path(folder).resolve()), "open")
 
     def status(self):
-        return dict(busy=self.session.busy(), message=self.session.message, rev=self.rev)
+        return dict(busy=self.session.busy(), message=str(self.session.message), rev=self.rev)
 
     def view(self):
         self.resolve_clones()
@@ -448,7 +449,7 @@ class Manager:
                     missing=missing,
                     names=self.lib.names, imports=list(self.lib.launcher.state["lists"]) if self.lib.launcher else [],
                     linked=self.linked, paths=list(map(str, self.paths)),
-                    warnings=self.lib.warnings + self.cache.get("warnings", []),
+                    warnings=list(map(str, self.lib.warnings)) + steam.warning_messages(self.cache),
                     patches=self.cache.get("patches", []), checked=self.cache.get("checked"),
                     count=self.cache.get("count", 0), newsTime=self.cache.get("newsTime"))
 
@@ -457,7 +458,7 @@ class Manager:
         for key in ids:
             mod = self.lib.mods.get(key)
             if not mod or mod.get("missing") or not any(Path(mod["path"]).glob("*.acp")):
-                raise ValueError(f"Missing mod {key}. Rescan, disable or remove it first.")
+                raise ValueError(tr("launch.missing_mod", mod=key))
             paths.append(mod["path"])
         self.session.launch(paths, continue_game)
 
@@ -476,7 +477,7 @@ class Manager:
         for key in ids:
             original = self.lib.mods.get(key, {}).get("clone_of")
             if original in ids and original not in off and key not in off and (key in adding or original in adding):
-                raise ValueError("Disable the other copy first. The clone and its Workshop original share a package ID.")
+                raise ValueError(tr("clone.duplicate"))
         self.state["lists"][current] = ids
         self.state["disabled"][current] = [key for key in ids if key in off]
         return [key for key in ids if key in cascade]
@@ -490,7 +491,7 @@ class Manager:
 
     def act(self, req):
         if req.get("rev") != self.rev or sha256(self.file.read_bytes()).digest() != self.digest:
-            raise ValueError("Playlists changed outside this window. Restart the manager to reload them.")
+            raise ValueError(tr("playlist.changed_externally"))
         self.resolve_clones()
         op = req["op"]
         state = self.state
@@ -505,11 +506,11 @@ class Manager:
         if test and op not in ("stop", "scan", "sync"):
             allowed = ("resume", "launch") if test.get("paused") else ("pause", "trial", "pass", "fail", "manual")
             if op not in allowed:
-                raise ValueError("Resume or end the paused test first." if test.get("paused") else
-                                 "Pause the test to launch normally, or end it to edit the playlist.")
+                raise ValueError(tr("test.resume_first") if test.get("paused") else
+                                 tr("test.pause_first"))
         if op in ("new", "copy", "rename", "import"):
             if not name or len(name) > 100 or name in lists or name in ("__proto__", "constructor"):
-                raise ValueError("Enter a unique playlist name of up to 100 characters.")
+                raise ValueError(tr("playlist.invalid_name"))
             if op == "import":
                 source = self.lib.launcher.state
                 lists[name] = source["lists"][req["source"]].copy()
@@ -531,7 +532,7 @@ class Manager:
             ids = req["ids"]
             if (not isinstance(ids, list) or len(set(ids)) != len(ids)
                     or set(ids) - self.lib.mods.keys() - set(selected)):
-                raise ValueError("Invalid mod list")
+                raise ValueError(tr("playlist.invalid_list"))
             cascade = self.edit(ids,off,approved)
         elif op == "toggle" and req["key"] in selected:
             off.symmetric_difference_update([req["key"]])
@@ -553,29 +554,29 @@ class Manager:
             self.launch(self.enabled(), **launch_options)
         elif op in ("pause", "resume", "stop") and test:
             if self.session.busy():
-                raise ValueError("Exit the game first.")
+                raise ValueError(tr("test.exit_first"))
             if op == "stop":
                 state["test"] = None
             else:
                 test["paused"] = op == "pause"
         elif op in ("start", "trial", "pass", "fail", "manual"):
             if self.session.busy():
-                raise ValueError("Exit the game before continuing the test.")
+                raise ValueError(tr("test.exit_to_continue"))
             review = False
             if op == "start":
                 enabled = self.enabled()
                 if not enabled:
-                    raise ValueError("Enable at least one mod before testing.")
+                    raise ValueError(tr("test.enable_first"))
                 dependencies(self.lib.mods, enabled)
                 test = dict(pool=enabled, second=False, launched=False, history=[],
                             cumulative=req.get("cumulative", False), kept=[])
                 state["test"] = test
             elif op == "manual":
                 if test and test["launched"]:
-                    raise ValueError("Report the previous trial first.")
+                    raise ValueError(tr("test.report_first"))
                 chosen = set(req["ids"])
                 if not chosen or not chosen.issubset(selected):
-                    raise ValueError("Select mods from this playlist first.")
+                    raise ValueError(tr("test.select_first"))
                 ids = [key for key in selected if key in chosen]
                 dependencies(self.lib.mods, ids)
                 if not test:
@@ -583,7 +584,7 @@ class Manager:
                     state["test"] = test
                 test["manual"] = ids
             elif not trial_parts(test)[1]:
-                raise ValueError("No active trial.")
+                raise ValueError(tr("test.none"))
             if op in ("pass", "fail"):
                 review = req.get("review", False) or "manual" in test
                 answer(test, op == "pass")
@@ -596,7 +597,7 @@ class Manager:
                 test["actual"] = actual
                 test["launched"] = True
         else:
-            raise ValueError("Action unavailable")
+            raise ValueError(tr("app.unavailable"))
         self.commit(rename=current if op == "rename" else None)
         return cascade
 
@@ -605,7 +606,7 @@ class Manager:
         try:
             original = self.file.read_bytes()
             if sha256(original).digest() != self.digest:
-                raise ValueError("Playlists changed on disk. Restart the manager to reload them.")
+                raise ValueError(tr("playlist.changed_on_disk"))
             changed = not playsets.matches(self.saved, self.state)
             path = self.lib.launcher_path
             if (changed or expected is not None) and (self.linked or path.is_file()):

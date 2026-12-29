@@ -10,6 +10,33 @@ Double-click **Start AOW4MM.cmd** for the native Windows application. The launch
 
 If the previous browser version is still running, close its console before editing playlists here. Both versions use the same playlist file.
 
+## Custom translations
+
+Use the language picker beside the theme button in the top bar. English is included. The manager remembers your selection in `data/settings.json`.
+
+To add a translation, save a UTF-8 JSON file such as `fr.json` in the `locales` folder beside `AOW4MM.exe` or `app.py`. Create the folder if needed. The picker scans that folder at startup and each time you open it. Select a language to apply it immediately.
+
+Use [`locales/en.json`](locales/en.json) in the source tree or `source/locales/en.json` in the portable ZIP as a template. Reserve `en.json` for English. Set `language.name` to the name you want to see in the picker. If you omit it, the picker uses the filename without the extension.
+
+For example, this file translates three labels and leaves the rest in English.
+
+```json
+{
+  "language.name": "Français",
+  "folders.button": "Dossiers",
+  "library.search": "Rechercher des mods",
+  "playlist.count": "{enabled} activés sur {total}"
+}
+```
+
+Keep the keys and the names inside braces unchanged. You can reorder placeholders and use `\n` for a line break. Missing, empty or incorrectly formatted entries fall back to English. The picker skips unreadable files and files without any valid entries. If your selected file is missing, the app uses English.
+
+An existing `data/translation.json` still works. It appears as **Custom** unless you give it a language name. The manager uses it by default until you choose a language.
+
+The `date.locale` key sets the Qt locale for month names, such as `fr_FR`. The `date.short`, `date.exact` and `date.picker` keys use Qt date and time formats. In Qt button labels, `&` marks a keyboard shortcut and `&&` displays a literal ampersand.
+
+Existing playlist names, mod metadata, Steam announcements and system messages keep their original text. The `playlist.default` key supplies a name only when the manager creates its first empty playlist. Run **Sync Steam** to replace warnings cached by older versions.
+
 ## Moving the manager and locating the game
 
 Close the manager and game before moving the entire AOW4MM folder, including `data`, to any writable folder. Start it with **Start AOW4MM.cmd**. The application keeps its settings, playlist files and backups with it.

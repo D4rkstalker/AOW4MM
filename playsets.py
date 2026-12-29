@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import time
 from uuid import uuid4
+from i18n import tr
 
 
 class Diverged(ValueError):
@@ -51,11 +52,11 @@ class Launcher:
         for pid, name, current in db.execute(
                 "SELECT id,name,isActive FROM playsets WHERE NOT isRemoved"):
             if name in self.playset_ids:
-                raise ValueError(f"Rename the duplicate playlist “{name}” in the Paradox launcher.")
+                raise ValueError(tr("sync.duplicate_name", name=name))
             self.playset_ids[name] = pid
             if current:
                 if self.state["current"] is not None:
-                    raise ValueError("Select a single active playlist in the Paradox launcher.")
+                    raise ValueError(tr("sync.single_active"))
                 self.state["current"] = name
             members = self.members[name] = {}
             off = self.state["disabled"][name] = []
@@ -63,7 +64,7 @@ class Launcher:
                     "SELECT modId,enabled FROM playsets_mods WHERE playsetId=? ORDER BY position",
                     (pid,)):
                 if mid not in keys or keys[mid] in members:
-                    raise ValueError(f"Check “{name}” for duplicate or unregistered entries in the launcher.")
+                    raise ValueError(tr("sync.invalid_entries", name=name))
                 members[keys[mid]] = mid
                 if not enabled:
                     off.append(keys[mid])
@@ -73,10 +74,10 @@ class Launcher:
         # The manager may see a new download or a local clone before the launcher does.
         mod = mods.get(key)
         if not mod or mod.get("missing") or not Path(mod["path"]).is_dir():
-            raise ValueError(f"Cannot register missing mod {key}. Install it or remove it from the playlist.")
+            raise ValueError(tr("sync.missing_mod", mod=key))
         local = key.startswith("local:")
         if not local and not key.isdecimal():
-            raise ValueError(f"Unknown launcher mod {key}.")
+            raise ValueError(tr("sync.unknown_mod", mod=key))
         mid = str(uuid4())
         db.execute("""INSERT INTO mods
                    (id, steamId, name, displayName, dirPath, status, source, timeUpdated, createdDate, isNew)
@@ -142,7 +143,7 @@ def read(path):
             db.execute("BEGIN")
             return Launcher(db)
     except sqlite3.Error as exc:
-        raise ValueError(f"Cannot read launcher playlists. Close the launcher and retry.\n{exc}") from exc
+        raise ValueError(tr("sync.read_failed", error=exc)) from exc
 
 
 def backup(path, file):
@@ -164,15 +165,15 @@ def transaction(path, expected, target, mods, rename, backup_file):
             db.execute("BEGIN IMMEDIATE")
             live = Launcher(db)
             if not matches(live.state, expected):
-                raise Diverged("Launcher playlists changed. Review the differences before editing again.")
+                raise Diverged(tr("sync.diverged"))
             if backup_file:
                 backup(path, backup_file)
             if not matches(live.state, target):
                 live.apply(db, target, mods, rename)
                 live = Launcher(db)
                 if not matches(live.state, target):
-                    raise ValueError("Could not verify the saved launcher playlists.")
+                    raise ValueError(tr("sync.verify_failed"))
             yield live
     except sqlite3.Error as exc:
-        raise ValueError(f"Could not sync launcher playlists. Close the Paradox launcher and retry.\n{exc}") from exc
+        raise ValueError(tr("sync.write_failed", error=exc)) from exc
 

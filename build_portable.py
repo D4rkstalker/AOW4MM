@@ -16,7 +16,8 @@ WORK = ROOT / "build"
 NAME = "AOW4MM"
 SOURCE = ["app.py", "desktop.py", "folders.py", "library.py", "locations.py", "manager.py", "playsets.py", "playlist_dialog.py", "test_playsets.py",
           "steam.py", "widgets.py", "test_manager.py", "test_desktop.py", "test_locations.py",
-          "test_cloning.py", "build_portable.py", "requirements.txt", "requirements-build.txt",
+          "test_cloning.py", "i18n.py", "test_i18n.py", "locales/en.json",
+          "build_portable.py", "requirements.txt", "requirements-build.txt",
           "Start AOW4MM.cmd", "Build portable.cmd", "README.md", "ui/crest.svg", "ui/down.svg",
           "ui/checked.svg", "notices/GPL-3.0-only.txt", "notices/LGPL-3.0-only.txt"]
 
@@ -61,6 +62,7 @@ def release(executable):
     archive = OUT / "AOW4MM-Windows-x64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         bundle.write(executable, executable.name, compress_type=zipfile.ZIP_STORED)
+        bundle.mkdir("locales")
         bundle.write(ROOT/"README.md","README.md")
         bundle.write(Path(sys.base_prefix)/"LICENSE.txt","notices/Python.txt")
         dist = metadata.distribution("pyinstaller")
@@ -98,6 +100,7 @@ def main():
                     "--windowed", "--onefile", "--name", NAME, "--icon", str(icon()),
                     "--specpath", str(WORK), "--workpath", str(WORK/"work"), "--distpath", str(OUT),
                     "--add-data", str(ROOT/"ui") + ":ui", "--hidden-import", "PySide6.QtSvg",
+                    "--add-data", str(ROOT/"locales/en.json") + ":locales",
                     str(ROOT/"app.py")], check=True)
     executable = OUT/(NAME+".exe")
     smoke(executable)

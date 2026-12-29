@@ -53,6 +53,81 @@ class NativeTests(unittest.TestCase):
         QTest.mouseClick(tree.viewport(),Qt.LeftButton,Qt.NoModifier,QPoint(tree.viewport().width()-offset,y))
         self.app.processEvents()
 
+    def test_custom_translation_keeps_sort_and_grid_state(self):
+        import i18n
+        from widgets import StandardTranslator
+        from PySide6.QtWidgets import QDialogButtonBox
+
+        data = self.paths[0]
+        translation = data / "translation.json"
+        translation.write_text('{"sort.updated":"Date", "test.next":"Suivant", "qt.save":"Enregistrer",'
+                               '"playlist.default":"Nouvelle liste", "app.title":"Gestionnaire"}', "utf-8")
+        self.enterContext(patch.object(i18n, "_strings", i18n.ENGLISH))
+        i18n.load_translation(translation)
+        translator = StandardTranslator()
+        self.app.installTranslator(translator)
+        self.addCleanup(self.app.removeTranslator, translator)
+        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.assertEqual(box.button(QDialogButtonBox.Save).text(), "Enregistrer")
+        self.assertEqual(box.button(QDialogButtonBox.Cancel).text(), "Cancel")
+        w = Window(self.w.manager)
+        self.addCleanup(w.close)
+        self.assertEqual(w.windowTitle(), "Gestionnaire")
+        self.assertEqual(w.playlist.currentText(), "My playlist")
+        w.playlist_sort.setCurrentText("Date")
+        self.assertEqual(w.right.topLevelItem(0).text(0), w.mods["3"]["name"])
+        self.assertEqual(w.ids, ["2", "3"])
+        w.tabs.setCurrentIndex(1)
+        w.grid_choose("2", True)
+        self.assertEqual(w.grid.status["2"], "Next")
+        self.assertIn("Suivant", w.grid.item(0).toolTip())
+
+    def test_language_picker_discovers_files_and_switches_in_place(self):
+        import i18n
+        self.enterContext(patch.object(i18n, "_strings", i18n.ENGLISH))
+        self.addCleanup(self.app.setApplicationName, self.app.applicationName())
+        w = self.w
+        self.assertEqual(w.language.count(), 1)
+        self.assertEqual(w.language.currentText(), "English")
+        w.query.setText("3")
+        w.playlist_sort.setCurrentText("Last updated")
+        w.tabs.setCurrentIndex(1)
+        w.grid_choose("2", True)
+        folder = self.paths[0].parent / "locales"
+        folder.mkdir()
+        file = folder / "fr.json"
+        file.write_text('{"language.name":"Français", "tabs.grid":"Grille", "sort.updated":"Date",'
+                        '"test.next":"Suivant", "steam.sync":"Actualiser", "library.search":"Chercher",'
+                        '"library.subscriptions_unavailable":"Hors ligne"}', "utf-8")
+        w.language.showPopup()
+        w.language.hidePopup()
+        self.assertEqual(w.language.count(), 2)
+        w.language.setCurrentText("Français")
+        self.assertEqual(w.language.currentData(), "fr")
+        reopened = Window(Manager(*self.paths))
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.language.currentData(), "fr")
+        self.assertEqual(reopened.sync.text(), "Actualiser")
+        self.assertEqual(w.sync.text(), "Actualiser")
+        self.assertEqual(w.query.placeholderText(), "Chercher")
+        self.assertEqual(w.query.text(), "3")
+        self.assertEqual(w.playlist_sort.currentText(), "Date")
+        self.assertEqual(w.ids, ["2", "3"])
+        self.assertEqual(w.tabs.currentIndex(), 1)
+        self.assertEqual(w.tabs.tabText(1), "Grille")
+        self.assertEqual(w.draft, {"2"})
+        self.assertIn("Suivant", w.grid.item(0).toolTip())
+        self.assertIn("Hors ligne", w.data["warnings"])
+        w.language.setCurrentText("English")
+        self.assertEqual(w.sync.text(), "Sync Steam")
+        self.assertEqual(Manager(*self.paths).prefs["language"], "en")
+        w.language.setCurrentText("Français")
+        file.unlink()
+        w.language.showPopup()
+        w.language.hidePopup()
+        self.assertEqual(w.language.currentText(), "English")
+        self.assertEqual(w.sync.text(), "Sync Steam")
+
     def test_folder_dialog(self):
         from folders import FolderDialog
         data, doc, game, workshop = self.paths

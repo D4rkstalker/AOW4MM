@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+from i18n import tr
 
 
 class FolderError(ValueError):
@@ -12,7 +13,7 @@ class FolderError(ValueError):
 TITLE = "Age of Wonders 4"
 APP_ID = "1669000"
 KEYS = ("documents", "game", "workshop")
-LABELS = ("Game Documents", "Game installation", "Steam Workshop")
+LABEL_KEYS = ("folders.documents", "folders.game", "steam.workshop")
 
 
 def registry(hive, key, value):
@@ -139,7 +140,7 @@ def overrides(data):
         if not isinstance(paths, dict) or not all(isinstance(v, str) for v in paths.values()):
             raise ValueError()
     except ValueError as exc:
-        raise FolderError("Saved folder settings could not be read. Choose folders again.") from exc
+        raise FolderError(tr("folders.settings_error")) from exc
     return {name: paths[name] for name in KEYS if paths.get(name)}
 
 
@@ -157,11 +158,11 @@ def problems(paths, manual):
     doc, game, workshop = paths
     errors = []
     if not doc.is_absolute() or not valid_documents(doc):
-        errors.append("Choose the Age of Wonders 4 user folder inside Documents / Paradox Interactive.")
+        errors.append(tr("folders.invalid_documents"))
     if not game.is_absolute() or not valid_game(game):
-        errors.append("Choose the installation folder containing AOW4.exe.")
+        errors.append(tr("folders.invalid_game"))
     if "workshop" in manual and (not workshop.is_absolute() or not valid_workshop(workshop)):
-        errors.append("Choose the 1669000 folder or a folder containing numeric Workshop mod subfolders.")
+        errors.append(tr("folders.invalid_workshop"))
     return errors
 
 

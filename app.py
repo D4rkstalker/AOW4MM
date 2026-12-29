@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import traceback
+from i18n import tr
 
 
 def main():
@@ -16,22 +17,26 @@ def main():
     from PySide6.QtCore import QLockFile
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QMessageBox
+    from widgets import LanguagePicker, StandardTranslator
     from desktop import Window
-    from manager import Manager, ROOT, save
+    from manager import Manager, ROOT, load, save
     from folders import FolderDialog
     from locations import FolderError
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Age of Wonders 4 Mod Manager")
+    settings = load(root / "data/settings.json", {})
+    language = LanguagePicker(root, settings.get("language"))
+    translator = StandardTranslator(app)
+    app.installTranslator(translator)
     app.setStyle("Fusion")
     app.setWindowIcon(QIcon(str(ROOT / "ui/crest.svg")))
     if "--smoke-test" in sys.argv:
-        return smoke_test(app, root, ROOT)
+        return smoke_test(app, root, ROOT, language)
     (root / "data").mkdir(exist_ok=True)
     lock = QLockFile(str(root / "data/desktop.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
-        QMessageBox.information(None, "AoW4 Mod Manager", "The manager is already open or its data folder is locked.")
+        QMessageBox.information(None, tr("app.short_name"), tr("app.locked"))
         return 1
     while True:
         try:
@@ -42,13 +47,13 @@ def main():
             if not picker.exec():
                 return 0
             save(root / "data/folders.json", picker.manual)
-    window = Window(manager)
+    window = Window(manager, language)
     window.check_playlists()
     window.show()
     return app.exec()
 
 
-def smoke_test(app, root, resources):
+def smoke_test(app, root, resources, language):
     """Exercise the packaged runtime and native controls without touching game data."""
     from tempfile import TemporaryDirectory
     from desktop import Window
@@ -61,11 +66,13 @@ def smoke_test(app, root, resources):
         (workshop / "123").mkdir(parents=True)
         (workshop / "123/Smoke.acp").write_bytes(b"TEST.RPK\0")
         manager = Manager(base / "data", doc, base / "game", workshop)
-        window = Window(manager)
+        window = Window(manager, language)
         window.check_playlists()
         window.show()
         app.processEvents()
         ok = (root == HOME and (resources / "ui/crest.svg").is_file()
+              and window.language.itemData(0) == "en" and window.language.isVisible()
+              and window.windowTitle() == language.catalogs[language.currentData()].get("app.title", tr("app.title"))
               and not app.windowIcon().pixmap(32, 32).isNull()
               and window.left.topLevelItemCount() == 1 and not window.grab().isNull())
         window.close()
@@ -78,7 +85,7 @@ def report(kind, value, tb):
         print(text, file=sys.stderr)
     if os.name == "nt" and "--smoke-test" not in sys.argv:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(None, text, "AoW4 Mod Manager", 16)
+        ctypes.windll.user32.MessageBoxW(None, text, tr("app.short_name"), 16)
 
 
 if __name__ == "__main__":

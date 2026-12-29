@@ -8,6 +8,7 @@ import json
 import re
 import struct
 
+from i18n import Message, tr
 import playsets
 
 
@@ -27,7 +28,7 @@ def fields(data, pos):
     mid = pos + 2 * n
     end = mid + 8 * large
     if end > len(data) or large > 100_000:
-        raise ValueError("Invalid object directory")
+        raise ValueError(tr("acp.invalid_directory"))
     offsets = dict(struct.iter_unpack("<BB", data[pos:mid]))
     offsets.update(struct.iter_unpack("<II", data[mid:end]))
     return {k: end + delta for k, delta in offsets.items()}
@@ -36,7 +37,7 @@ def fields(data, pos):
 def string(data, pos):
     length = u32(data, pos)
     if length > 65536 or pos + 4 + length > len(data):
-        raise ValueError("Invalid string")
+        raise ValueError(tr("acp.invalid_string"))
     raw = data[pos + 4:pos + 4 + length]
     try:
         return raw.decode("utf-8").strip()
@@ -47,7 +48,7 @@ def string(data, pos):
 def objects(data, pos, code):
     for _, start in sorted(fields(data, pos + 3).items()):
         if data[start:start+4] != code:
-            raise ValueError("Unrecognized ACP record")
+            raise ValueError(tr("acp.unrecognized_record"))
         yield fields(data, start + 17)
 
 
@@ -60,13 +61,13 @@ def package_names(data, root):
     count = u32(data, pos)
     pos += 4
     if count > 4096 or pos + count * 4 > end:
-        raise ValueError("Invalid requirement count")
+        raise ValueError(tr("acp.invalid_count"))
     result = []
     for _ in range(count):
         name = string(data, pos)
         pos += 4 + u32(data, pos)
         if not name or pos > end:
-            raise ValueError("Invalid package requirement")
+            raise ValueError(tr("acp.invalid_requirement"))
         result.append(name)
     return result
 
@@ -80,7 +81,7 @@ def package(data):
     hooks = {}
     try:
         if data[:4] != b"CPR\0":
-            raise ValueError("Unknown header")
+            raise ValueError(tr("acp.unknown_header"))
         root = fields(data, 36)
         for k, key in [(20, "package"), (21, "title"), (23, "author")]:
             if k in root:
@@ -93,7 +94,7 @@ def package(data):
             for pack in objects(data, root[38], b"\x04\x12@\0"):
                 name = string(data, pack[1]).upper()
                 if not name.endswith(".RPK"):
-                    raise ValueError("Invalid RPK name")
+                    raise ValueError(tr("acp.invalid_rpk"))
                 entries = hooks.setdefault(name, set())
                 if 2 in pack:
                     for item in objects(data, pack[2], b"\x06\x12@\0"):
@@ -104,7 +105,7 @@ def package(data):
                         else:
                             info["partial"] = True
         elif b"\x04\x12@\0\x80" in data:
-            raise ValueError("Unexpected pack location")
+            raise ValueError(tr("acp.pack_location"))
     except (IndexError, KeyError, ValueError, struct.error):
         info["partial"] = True
         # Conservatively fall back to filenames only for unfamiliar formats.
@@ -162,7 +163,7 @@ def clone_local(source, mods, acp_name=None):
     """Copy a complete Workshop directory. Publish only after a successful copy."""
     def guard(path):
         if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-            raise ValueError(f"Cannot clone a linked file or directory: {path.name}")
+            raise ValueError(tr("clone.linked_file", name=path.name))
 
     def check_entries(directory, entries):
         for name in entries:
@@ -174,24 +175,24 @@ def clone_local(source, mods, acp_name=None):
     if acp_name is not None:
         acps = [p for p in acps if p.name == acp_name]
     if len(acps) != 1:
-        raise ValueError("Choose exactly one root ACP file for the local folder name.")
+        raise ValueError(tr("clone.choose_acp"))
     stem = acps[0].stem
     if (not stem or stem in (".", "..") or stem.endswith((" ", ".")) or
             (hasattr(os.path, "isreserved") and os.path.isreserved(stem))):
-        raise ValueError("The ACP name cannot be used as a Windows folder name.")
+        raise ValueError(tr("clone.invalid_name"))
     if mods.resolve().is_relative_to(source.resolve()):
-        raise ValueError("Local mods cannot be stored inside the Workshop mod.")
+        raise ValueError(tr("clone.nested"))
     target = mods / stem
     if os.path.lexists(target):
-        raise FileExistsError(f"Local folder already exists. No files were changed.\n{target}")
+        raise FileExistsError(tr("clone.folder_exists", path=target))
     mods.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".aow4mm-copy-", dir=mods) as temp:
         staged = Path(temp) / "files"
         shutil.copytree(source, staged, ignore=check_entries, copy_function=shutil.copy2)
         if not (staged / acps[0].name).is_file():
-            raise ValueError("Workshop files changed during the copy. Rescan and try again.")
+            raise ValueError(tr("clone.files_changed"))
         if os.path.lexists(target):
-            raise FileExistsError(f"Local folder already exists: {target}")
+            raise FileExistsError(tr("clone.collision", path=target))
         staged.rename(target)
     return target
 
@@ -220,7 +221,7 @@ def resolve_packages(mods, enabled=()):
                 if dep not in deps:
                     deps.append(dep)
             else:
-                issues.append(f"{name} ({'multiple installed copies' if matches else 'missing'})")
+                issues.append(Message("dependencies.multiple" if matches else "dependencies.missing", name=name))
         mod["deps"], mod["issues"] = deps, issues
 
 
@@ -234,15 +235,15 @@ class Library:
         try:
             self.launcher = playsets.read(self.launcher_path)
         except ValueError as error:
-            self.warnings.append(f"Playlist sync unavailable. {error}")
+            self.warnings.append(Message("library.sync_error", error=str(error)))
         rows = self.launcher.rows if self.launcher else {}
         self.labels = self.launcher.labels if self.launcher else {}
         stamps, subscriptions = manifest(workshop.parent.parent / "appworkshop_1669000.acf")
         if subscriptions is None:
-            self.warnings.append("Steam subscription flags unavailable. Using launcher or disk records.")
+            self.warnings.append(Message("library.subscriptions_unavailable"))
         for base, local in [(workshop, False), (doc / "mods", True)]:
             if not base.is_dir():
-                self.warnings.append(f"Missing directory: {base}")
+                self.warnings.append(Message("library.missing_directory", path=base))
                 continue
             for folder in base.iterdir():
                 if not folder.is_dir() or (not local and not folder.name.isdecimal()):
@@ -253,7 +254,7 @@ class Library:
                               not local and (key in subscriptions if subscriptions is not None
                                              else key in rows or not rows))
                 except OSError as error:
-                    self.warnings.append(f"{folder.name}: {error}")
+                    self.warnings.append(Message("library.read_error", folder=folder.name, error=str(error)))
         missing = subscriptions if subscriptions is not None else {k for k in rows if k.isdecimal()}
         for key in missing - self.mods.keys():
             self.mods[key] = dict(name=rows.get(key, (key,))[0] or key, sub=True, missing=True,
@@ -276,7 +277,7 @@ class Library:
                 except OSError as error:
                     self.warnings.append(str(error))
         if not self.names and wanted:
-            self.warnings.append("Could not verify RPKs against the game Content folder.")
+            self.warnings.append(Message("library.unverified"))
 
     def read(self, folder, key, local, record, stamp, sub):
         acps = list(folder.glob("*.acp"))
