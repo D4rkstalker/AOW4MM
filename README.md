@@ -1,6 +1,7 @@
 # Age of Wonders 4 Mod Manager
 
 A (Hopefully) better launcher than the vanilla one, meant for large modded playthroughs 
+<img width="1435" height="969" alt="thumbnail" src="https://github.com/user-attachments/assets/7e4a45f3-2989-43a1-bd4e-7c14b3f2efe0" />
 
 -Side-by-Side view for easier playlist management
 
@@ -8,31 +9,34 @@ A (Hopefully) better launcher than the vanilla one, meant for large modded playt
 
 -Mod version and compatibility checker (Experimental):
 
-  -View how many versions a mod is behind, and last updated timestamp. 
+
+-	View how many versions a mod is behind, and last updated timestamp. 
   
-  -What RPK entries it hooks
+-	What RPK entries it hooks
+  <img width="690" height="656" alt="Screenshot 2026-12-29 114139" src="https://github.com/user-attachments/assets/8f30ac00-8e38-420f-b4a3-92d8a2cd1f22" />
   
-  -Potentially conflicting RPK hooks in active playlist 
+-Potentially conflicting RPK hooks in active playlist 
   
 -Binary Test utility:
 
-  -For when your mod list is borked. 
+-	For when your mod list is borked. 
   
-  -Creates a temporary Test playlist, and automatically manage the modlist halving. 
+-	Creates a temporary Test playlist, and automatically manage the modlist halving. 
   
-  -Tracks working vs broken mods 
+-	Tracks working vs broken mods 
   
-  -Steps: 
-  
-    -Start a test and the launcher will automatically launch a game session with half of the mods in the playlist enabled, including all dependencies. 
-    
-    -Test whatever you need in the game.
-    
-    -Upon closing choose if the playlist works. 
-    
-    -The test utility will halve the playlist again and relaunch
-    
-    -Repeat until you have narrowed down the broken mod
+-	Steps: 
+	
+	1. Start a test and the launcher will automatically launch a game session with half of the mods in the playlist enabled, including all dependencies. 
+	
+	2. Test whatever you need in the game.
+	
+	3. Upon closing choose if the playlist works. 
+	
+	4. The test utility will halve the playlist again and relaunch
+	
+	5. Repeat until you have narrowed down the broken mod
+<img width="1421" height="961" alt="Screenshot 2026-12-29 114254" src="https://github.com/user-attachments/assets/64feb9ef-c403-4fa5-bf4c-ff4233533b3d" />
 
 
 ## Portable Windows download
