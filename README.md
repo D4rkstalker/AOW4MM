@@ -3,20 +3,35 @@
 A (Hopefully) better launcher than the vanilla one, meant for large modded playthroughs 
 
 -Side-by-Side view for easier playlist management
+
 -Better and more advanced mod filtering 
+
 -Mod version and compatibility checker (Experimental):
+
   -View how many versions a mod is behind, and last updated timestamp. 
+  
   -What RPK entries it hooks
+  
   -Potentially conflicting RPK hooks in active playlist 
+  
 -Binary Test utility:
+
   -For when your mod list is borked. 
+  
   -Creates a temporary Test playlist, and automatically manage the modlist halving. 
+  
   -Tracks working vs broken mods 
+  
   -Steps: 
+  
     -Start a test and the launcher will automatically launch a game session with half of the mods in the playlist enabled, including all dependencies. 
+    
     -Test whatever you need in the game.
+    
     -Upon closing choose if the playlist works. 
+    
     -The test utility will halve the playlist again and relaunch
+    
     -Repeat until you have narrowed down the broken mod
 
 
