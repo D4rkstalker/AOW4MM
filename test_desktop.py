@@ -196,7 +196,10 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(opened.call_args.args[0].toString(), "steam://url/CommunityFilePage/3469068865")
         with patch("desktop.QDesktopServices.openUrl", return_value=False) as opened, patch.object(self.w, "error") as error:
             item.trigger()
-            opened.assert_called_once()
+            # steam:// handler missing: https fallback is tried before erroring.
+            self.assertEqual([c.args[0].toString() for c in opened.call_args_list],
+                             ["steam://url/CommunityFilePage/3469068865",
+                              "https://steamcommunity.com/sharedfiles/filedetails/?id=3469068865"])
             error.assert_called_once()
         self.assertFalse(any("Workshop" in a.text() for a in self.w.menu("local:test").actions()))
 
@@ -312,9 +315,9 @@ class NativeTests(unittest.TestCase):
         with patch.object(w.manager, "launch") as launch:
             QTimer.singleShot(0, lambda:choose(True))
             w.test_button.click()
-            launch.assert_called_with(["2"])
+            launch.assert_called_with(["2"], trial=True)
             w.trial_actions["pass"].click()
-            launch.assert_called_with(["2","3"])
+            launch.assert_called_with(["2","3"], trial=True)
             self.assertIn("1 kept + 1 new", w.question.text())
             with patch.object(w, "info") as info:
                 w.history()
@@ -327,7 +330,7 @@ class NativeTests(unittest.TestCase):
             QTimer.singleShot(0, lambda:choose(False))
             w.test_button.click()
             w.trial_actions["pass"].click()
-            launch.assert_called_with(["3"])
+            launch.assert_called_with(["3"], trial=True)
             self.assertEqual(defaults, [False, False])
 
     def test_grid_manual_selection(self):
@@ -351,12 +354,12 @@ class NativeTests(unittest.TestCase):
             click(0, Qt.RightButton)
             self.assertEqual(w.grid.status, {"3":"Next","4":"Next"})
             w.grid_launch.click()
-            launch.assert_called_once_with(["3","4"])
+            launch.assert_called_once_with(["3","4"], trial=True)
             w.trial_actions["fail"].click()
             self.assertEqual(w.grid.status, {"3":"Failed","4":"Failed"})
             click(1)
             w.grid_launch.click()
-            launch.assert_called_with(["3"])
+            launch.assert_called_with(["3"], trial=True)
             w.trial_actions["pass"].click()
             self.assertEqual(w.grid.status, {"3":"Worked","4":"Failed"})
             self.assertEqual(w.data["enabled"], list("241"))
@@ -390,11 +393,11 @@ class NativeTests(unittest.TestCase):
             w.grid_choose("4", True)
             self.assertTrue(w.trial_actions["trial"].isHidden())
             w.grid_launch.click()
-            launch.assert_called_with(list("124"), continue_game=True)
+            launch.assert_called_with(list("124"), trial=True, continue_game=True)
             w.trial_actions["fail"].click()
             self.assertEqual(w.grid.status["4"], "Failed")
             w.trial_actions["trial"].click()
-            launch.assert_called_with(list("123"), continue_game=True)
+            launch.assert_called_with(list("123"), trial=True, continue_game=True)
             w.trial_actions["fail"].click()
             self.assertEqual(w.grid.status["3"], "Failed")
 
@@ -428,9 +431,9 @@ class NativeTests(unittest.TestCase):
             w.act("launch")
             launch.assert_called_once_with(ids)
             w.act("start")
-            launch.assert_called_with(ids[:2])
+            launch.assert_called_with(ids[:2], trial=True)
             w.act("pass")
-            launch.assert_called_with(ids[2:])
+            launch.assert_called_with(ids[2:], trial=True)
             w.act("stop")
 
     def test_sorted_actions_use_mod_identity(self):

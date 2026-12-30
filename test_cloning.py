@@ -94,6 +94,34 @@ class CloneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.m.act(dict(op="order",rev=self.m.rev,ids=[key,"123"]))
 
+    def test_launch_guard_clone_and_original(self):
+        self.m.lib, _ = self.m.clone_workshop("123")
+        key = "local:package name"
+        (self.paths[2] / "AOW4.exe").touch()
+        with patch("manager.game_running", return_value=False), \
+                patch("manager.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            # Either copy alone launches normally.
+            for ids in ([key], ["123"]):
+                self.m.launch(ids)
+                self.assertFalse(self.m.session.busy())
+            calls = popen.call_count
+            # A pre-existing enabled pair is refused at launch, in any order,
+            # before any process is spawned or config substituted.
+            for ids in ([key, "123"], ["123", key]):
+                with self.assertRaisesRegex(ValueError, "Disable the other copy"):
+                    self.m.launch(ids)
+            self.assertEqual(popen.call_count, calls)
+            self.assertFalse((self.doc / "content_load.json").exists())
+            # Binary-test trial launch of the pair is refused too. The pair is
+            # planted directly in state, simulating an imported playlist that
+            # bypassed the edit-time check.
+            self.m.state["lists"][self.m.state["current"]] = [key, "123"]
+            self.m.commit()
+            with self.assertRaisesRegex(ValueError, "Disable the other copy"):
+                self.m.act(dict(op="manual", rev=self.m.rev, ids=[key, "123"]))
+            self.assertEqual(popen.call_count, calls)
+
     def test_compare_independent_of_steam_releases(self):
         m = self.m
         self.assertEqual(m.lib.rpk_times,{"HERO_EVENTS.RPK":2500})

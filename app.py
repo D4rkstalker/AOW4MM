@@ -1,18 +1,29 @@
-"""Windows desktop entry point for AoW4 Mod Manager."""
+"""Desktop entry point for AoW4 Mod Manager."""
 import os
 from pathlib import Path
 import sys
 import traceback
 from i18n import tr
+import ui_support
+
+
+def venv_python(root, executable=None, os_name=None):
+    """Interpreter inside the private .venv for this platform."""
+    if (os.name if os_name is None else os_name) == "nt":
+        name = Path(sys.executable if executable is None else executable).name
+        return root / ".venv" / "Scripts" / name
+    return root / ".venv" / "bin" / "python"
 
 
 def main():
     frozen = getattr(sys, "frozen", False)
     root = Path(sys.executable if frozen else __file__).resolve().parent
-    venv = root / ".venv" / "Scripts" / Path(sys.executable).name
-    if not frozen and venv.exists() and Path(sys.prefix) != root / ".venv":
+    venv = venv_python(root)
+    in_venv = Path(sys.prefix).resolve() == (root / ".venv").resolve()
+    if not frozen and venv.exists() and not in_venv and not os.environ.get("AOW4MM_VENV_REEXEC"):
         import subprocess
-        return subprocess.call([str(venv), str(root / "app.py"), *sys.argv[1:]])
+        env = {**os.environ, "AOW4MM_VENV_REEXEC": "1"}
+        return subprocess.call([str(venv), str(root / "app.py"), *sys.argv[1:]], env=env)
 
     from PySide6.QtCore import QLockFile
     from PySide6.QtGui import QIcon
@@ -24,16 +35,23 @@ def main():
     from locations import FolderError
 
     app = QApplication(sys.argv)
-    settings = load(root / "data/settings.json", {})
-    language = LanguagePicker(root, settings.get("language"))
+    # Frozen Linux (AppImage) data lives under XDG; source runs and the
+    # Windows portable build keep data/ beside the app.
+    data = ui_support.prepare_data_dir(root, frozen)
+    try:
+        settings = load(data / "settings.json", {})
+    except (OSError, ValueError, RecursionError):
+        settings = {}  # Manager recovers the file and surfaces the warning.
+    if not isinstance(settings, dict):
+        settings = {}
+    language = LanguagePicker(root, settings.get("language"), data)
     translator = StandardTranslator(app)
     app.installTranslator(translator)
     app.setStyle("Fusion")
     app.setWindowIcon(QIcon(str(ROOT / "ui/crest.svg")))
     if "--smoke-test" in sys.argv:
         return smoke_test(app, root, ROOT, language)
-    (root / "data").mkdir(exist_ok=True)
-    lock = QLockFile(str(root / "data/desktop.lock"))
+    lock = QLockFile(str(data / "desktop.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
         QMessageBox.information(None, tr("app.short_name"), tr("app.locked"))
@@ -43,10 +61,10 @@ def main():
             manager = Manager()
             break
         except FolderError as exc:
-            picker = FolderDialog(root / "data", message=str(exc))
+            picker = FolderDialog(data, message=str(exc))
             if not picker.exec():
                 return 0
-            save(root / "data/folders.json", picker.manual)
+            save(data / "folders.json", picker.manual)
     window = Window(manager, language)
     window.check_playlists()
     window.show()
@@ -83,9 +101,28 @@ def report(kind, value, tb):
     text = "".join(traceback.format_exception(kind, value, tb))
     if sys.stderr:
         print(text, file=sys.stderr)
-    if os.name == "nt" and "--smoke-test" not in sys.argv:
+    if "--smoke-test" in sys.argv:
+        return
+    if os.name == "nt":
         import ctypes
         ctypes.windll.user32.MessageBoxW(None, text, tr("app.short_name"), 16)
+        return
+    # Linux: a .desktop/AppImage launch has no visible stderr, so keep a
+    # log in the data directory and show a dialog when Qt is up.
+    try:
+        root = Path(sys.executable if getattr(sys, "frozen", False)
+                    else __file__).resolve().parent
+        data = ui_support.prepare_data_dir(root, getattr(sys, "frozen", False))
+        with open(data / "crash.log", "a", encoding="utf-8") as log:
+            log.write(text + "\n")
+    except OSError:
+        pass
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        if QApplication.instance() is not None:
+            QMessageBox.critical(None, tr("app.short_name"), text)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

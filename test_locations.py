@@ -32,6 +32,11 @@ class Locations(unittest.TestCase):
         (self.ws / "123/Test.acp").write_bytes(b"TEST.RPK\0")
         (self.steam / "steamapps/libraryfolders.vdf").write_text(
             '"libraryfolders"\n{\n"1"\n{\n"path"\t' + json.dumps(str(self.other)) + '\n}\n}')
+        # These fixtures model the Windows layout; select that branch
+        # explicitly so the suite also passes on Linux.
+        flag = patch("locations.IS_LINUX", False)
+        flag.start()
+        self.addCleanup(flag.stop)
         for target, value in [("locations.document_roots", [self.root/"empty", documents]),
                               ("locations.steam_roots", [self.steam]), ("manager.game_running", False)]:
             mock = patch(target,return_value=value)

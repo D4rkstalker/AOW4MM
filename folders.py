@@ -24,6 +24,7 @@ class FolderDialog(QDialog):
         self.message.setVisible(bool(message))
         layout.addWidget(self.message)
         self.automatic = locations.discover()
+        self.install = locations.discover_install() if locations.IS_LINUX else None
         try:
             saved = locations.overrides(data)
         except (ValueError, OSError, TypeError):
@@ -46,6 +47,24 @@ class FolderDialog(QDialog):
             line(layout, (field, 1), button(tr("folders.browse"), lambda key=key: self.browse(key)),
                  button(tr("folders.auto"), field.clear, tip=tr("folders.auto_hint")))
             layout.addWidget(label(hints[i], "muted"))
+        if locations.IS_LINUX:
+            # Optional Proton overrides, stored in folders.json as the
+            # EXTRA_KEYS locations.overrides already understands. Blank
+            # means auto-detect, exactly like the folder fields above.
+            for key in locations.EXTRA_KEYS:
+                status = label("", "muted")
+                self.states[key] = status
+                line(layout, label(tr(f"folders.{key}")), None, status)
+                field = QLineEdit(saved.get(key, ""))
+                field.setAccessibleName(tr(f"folders.{key}"))
+                field.setClearButtonEnabled(True)
+                self.fields[key] = field
+                field.textChanged.connect(self.validate)
+                line(layout, (field, 1),
+                     button(tr("folders.browse"), lambda key=key: self.browse(key)),
+                     button(tr("folders.auto"), field.clear,
+                            tip=tr("folders.auto_hint")))
+                layout.addWidget(label(tr(f"folders.{key}_hint"), "muted"))
         layout.addStretch()
         actions = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         self.save_button = actions.button(QDialogButtonBox.Save)
@@ -57,10 +76,16 @@ class FolderDialog(QDialog):
     def update_auto(self):
         for key, path in zip(locations.KEYS, self.automatic):
             self.fields[key].setPlaceholderText(str(path))
+        if self.install is not None:
+            for key in locations.EXTRA_KEYS:
+                value = getattr(self.install, key)
+                self.fields[key].setPlaceholderText(str(value) if value else "")
         self.validate()
 
     def reset(self):
         self.automatic = locations.discover()
+        if locations.IS_LINUX:
+            self.install = locations.discover_install()
         for field in self.fields.values():
             field.clear()
         self.update_auto()
@@ -70,9 +95,14 @@ class FolderDialog(QDialog):
         start = Path(field.text() or field.placeholderText())
         while not start.is_dir() and start != start.parent:
             start = start.parent
-        title = tr("folders.select", folder=tr(locations.LABEL_KEYS[locations.KEYS.index(key)]))
-        chosen = QFileDialog.getExistingDirectory(self, title,
-                                                  str(start) if start.is_dir() else str(Path.home()))
+        label_key = (locations.LABEL_KEYS[locations.KEYS.index(key)]
+                     if key in locations.KEYS else f"folders.{key}")
+        title = tr("folders.select", folder=tr(label_key))
+        start = str(start) if start.is_dir() else str(Path.home())
+        if key == "proton":
+            chosen = QFileDialog.getOpenFileName(self, title, start)[0]
+        else:
+            chosen = QFileDialog.getExistingDirectory(self, title, start)
         if chosen:
             field.setText(str(Path(chosen)))
 
@@ -89,6 +119,21 @@ class FolderDialog(QDialog):
                 status = tr("folders.manual") if key in self.manual else tr("folders.detected")
             elif key == "workshop" and key not in self.manual:
                 status = tr("folders.no_downloads")
+            else:
+                status = tr("folders.unrecognized")
+            self.states[key].setText(status)
+        # Prefix/Proton overrides never block saving: a wrong value falls
+        # back to discovery, and the status line says so.
+        for key in locations.EXTRA_KEYS:
+            if key not in self.fields:
+                continue
+            value = self.manual.get(key, "")
+            if not value:
+                status = tr("folders.detected")
+            elif key == "prefix" and (Path(value).expanduser() / "drive_c").is_dir():
+                status = tr("folders.manual")
+            elif key == "proton" and Path(value).expanduser().is_file():
+                status = tr("folders.manual")
             else:
                 status = tr("folders.unrecognized")
             self.states[key].setText(status)

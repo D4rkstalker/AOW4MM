@@ -9,6 +9,7 @@ import re
 import struct
 
 from i18n import Message, tr
+from locations import local_mods_dirs, suffix_paths
 import playsets
 
 
@@ -16,9 +17,39 @@ def u32(data, pos):
     return struct.unpack_from("<I", data, pos)[0]
 
 
-def fields(data, pos):
+class _WorkBudget:
+    """Bound total ACP parse work for one package() call.
+
+    Directory entries can alias the same record many times, and nested
+    aliased directories multiply that work quadratically (a crafted 32 KB
+    ACP took ~15 s). Deduplication by offset (below) removes the repeated
+    parsing; this budget is the backstop for overlapping-but-distinct
+    offsets. Exceeding it raises ValueError, which package() already
+    degrades to a partial parse. The limit is far above legitimate files:
+    each hooked item costs only a handful of units.
+    """
+
+    LIMIT = 500_000
+
+    def __init__(self):
+        self.remaining = self.LIMIT
+        self.field_cache = {}
+        self.object_cache = {}
+        self.string_cache = {}
+
+    def charge(self, units=1):
+        self.remaining -= units
+        if self.remaining < 0:
+            raise ValueError(tr("acp.invalid_directory"))
+
+
+def fields(data, pos, budget=None):
     """Triumph object directory. Small offsets precede 32-bit entries."""
+    if budget is not None and pos in budget.field_cache:
+        budget.charge()
+        return budget.field_cache[pos]
     n = data[pos]
+    start = pos
     pos += 1
     large = 0
     if n & 128:
@@ -29,30 +60,64 @@ def fields(data, pos):
     end = mid + 8 * large
     if end > len(data) or large > 100_000:
         raise ValueError(tr("acp.invalid_directory"))
+    if budget is not None:
+        budget.charge(1 + n + large)
     offsets = dict(struct.iter_unpack("<BB", data[pos:mid]))
     offsets.update(struct.iter_unpack("<II", data[mid:end]))
-    return {k: end + delta for k, delta in offsets.items()}
+    result = {k: end + delta for k, delta in offsets.items()}
+    if budget is not None:
+        budget.field_cache[start] = result
+    return result
 
 
-def string(data, pos):
+def string(data, pos, budget=None):
+    if budget is not None and pos in budget.string_cache:
+        budget.charge()
+        return budget.string_cache[pos]
     length = u32(data, pos)
     if length > 65536 or pos + 4 + length > len(data):
         raise ValueError(tr("acp.invalid_string"))
+    if budget is not None:
+        budget.charge(1 + length // 1024)
     raw = data[pos + 4:pos + 4 + length]
     try:
-        return raw.decode("utf-8").strip()
+        result = raw.decode("utf-8").strip()
     except UnicodeDecodeError:
-        return raw.decode("cp1252", "replace").strip()
+        result = raw.decode("cp1252", "replace").strip()
+    if budget is not None:
+        budget.string_cache[pos] = result
+    return result
 
 
-def objects(data, pos, code):
-    for _, start in sorted(fields(data, pos + 3).items()):
+def objects(data, pos, code, budget=None):
+    """Records in an array directory, each distinct offset parsed once.
+
+    Aliased entries pointing at an already-seen record are skipped: they
+    would yield identical fields, so results are unchanged.
+    """
+    key = (pos, code)
+    if budget is not None and key in budget.object_cache:
+        budget.charge()
+        yield from budget.object_cache[key]
+        return
+    records = []
+    seen = set()
+    for _, start in sorted(fields(data, pos + 3, budget).items()):
+        if budget is not None:
+            budget.charge()
+        if start in seen:
+            continue
+        seen.add(start)
         if data[start:start+4] != code:
             raise ValueError(tr("acp.unrecognized_record"))
-        yield fields(data, start + 17)
+        record = fields(data, start + 17, budget)
+        records.append(record)
+        yield record
+    if budget is not None:
+        budget.object_cache[key] = records
 
 
-def package_names(data, root):
+def package_names(data, root, budget=None):
     """Field 33 is a counted array of length-prefixed internal package names."""
     if 33 not in root:
         return []
@@ -64,7 +129,7 @@ def package_names(data, root):
         raise ValueError(tr("acp.invalid_count"))
     result = []
     for _ in range(count):
-        name = string(data, pos)
+        name = string(data, pos, budget)
         pos += 4 + u32(data, pos)
         if not name or pos > end:
             raise ValueError(tr("acp.invalid_requirement"))
@@ -79,26 +144,35 @@ def package(data):
     """
     info = {}
     hooks = {}
+    budget = _WorkBudget()
     try:
         if data[:4] != b"CPR\0":
             raise ValueError(tr("acp.unknown_header"))
-        root = fields(data, 36)
+        root = fields(data, 36, budget)
         for k, key in [(20, "package"), (21, "title"), (23, "author")]:
             if k in root:
-                info[key] = string(data, root[k])
+                info[key] = string(data, root[k], budget)
         try:
-            info["requires"] = package_names(data, root)
+            info["requires"] = package_names(data, root, budget)
         except (ValueError, struct.error):
             info["partial"] = True
         if 38 in root:
-            for pack in objects(data, root[38], b"\x04\x12@\0"):
-                name = string(data, pack[1]).upper()
+            seen_arrays = set()
+            seen_targets = set()
+            for pack in objects(data, root[38], b"\x04\x12@\0", budget):
+                name = string(data, pack[1], budget).upper()
                 if not name.endswith(".RPK"):
                     raise ValueError(tr("acp.invalid_rpk"))
                 entries = hooks.setdefault(name, set())
-                if 2 in pack:
-                    for item in objects(data, pack[2], b"\x06\x12@\0"):
-                        target = string(data, item[3])
+                # The same item array under the same pack name unions the
+                # same IDs; processing it again cannot change the result.
+                if 2 in pack and (name, pack[2]) not in seen_arrays:
+                    seen_arrays.add((name, pack[2]))
+                    for item in objects(data, pack[2], b"\x06\x12@\0", budget):
+                        if (name, item[3]) in seen_targets:
+                            continue
+                        seen_targets.add((name, item[3]))
+                        target = string(data, item[3], budget)
                         m = re.match(r"\[#([0-9A-Fa-f]{16})\]", target)
                         if m:
                             entries.add(m[1].upper())
@@ -159,19 +233,21 @@ def manifest(path):
     return stamps, subs if sep and subs else None
 
 
-def clone_local(source, mods, acp_name=None):
+def clone_local(source, mods, acp_name=None, cancel=None):
     """Copy a complete Workshop directory. Publish only after a successful copy."""
     def guard(path):
         if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
             raise ValueError(tr("clone.linked_file", name=path.name))
 
     def check_entries(directory, entries):
+        if cancel:
+            cancel()
         for name in entries:
             guard(Path(directory) / name)
         return ()
 
     guard(source)
-    acps = [p for p in source.glob("*.acp") if p.is_file()]
+    acps = [p for p in suffix_paths(source, ".acp") if p.is_file()]
     if acp_name is not None:
         acps = [p for p in acps if p.name == acp_name]
     if len(acps) != 1:
@@ -186,6 +262,8 @@ def clone_local(source, mods, acp_name=None):
     if os.path.lexists(target):
         raise FileExistsError(tr("clone.folder_exists", path=target))
     mods.mkdir(exist_ok=True)
+    if cancel:
+        cancel()
     with tempfile.TemporaryDirectory(prefix=".aow4mm-copy-", dir=mods) as temp:
         staged = Path(temp) / "files"
         shutil.copytree(source, staged, ignore=check_entries, copy_function=shutil.copy2)
@@ -226,14 +304,15 @@ def resolve_packages(mods, enabled=()):
 
 
 class Library:
-    def __init__(self, doc, game, workshop):
+    def __init__(self, doc, game, workshop, prefix=None, cancel=None):
         self.doc, self.game, self.workshop = doc, game, workshop
+        self.prefix = prefix
         self.mods, self.thumbs, self.names, self.warnings = {}, {}, {}, []
         self.rpk_times = {}
         self.launcher_path = doc / "launcher-v2.sqlite"
         self.launcher = None
         try:
-            self.launcher = playsets.read(self.launcher_path)
+            self.launcher = playsets.read(self.launcher_path, prefix, workshop)
         except ValueError as error:
             self.warnings.append(Message("library.sync_error", error=str(error)))
         rows = self.launcher.rows if self.launcher else {}
@@ -241,14 +320,27 @@ class Library:
         stamps, subscriptions = manifest(workshop.parent.parent / "appworkshop_1669000.acf")
         if subscriptions is None:
             self.warnings.append(Message("library.subscriptions_unavailable"))
-        for base, local in [(workshop, False), (doc / "mods", True)]:
+        local_dirs = local_mods_dirs(doc)
+        if len(local_dirs) > 1:
+            self.warnings.append(Message("library.mods_dirs_both", path=doc))
+        bases = [(workshop, False)] + [(base, True) for base in local_dirs or [doc / "mods"]]
+        for base, local in bases:
             if not base.is_dir():
                 self.warnings.append(Message("library.missing_directory", path=base))
                 continue
-            for folder in base.iterdir():
+            for folder in sorted(base.iterdir(), key=lambda p: (p.name.casefold(), p.name)):
+                if cancel:
+                    cancel()
                 if not folder.is_dir() or (not local and not folder.name.isdecimal()):
                     continue
                 key = "local:" + folder.name.casefold() if local else folder.name
+                if local and key in self.mods:
+                    # "Foo" and "foo" are distinct folders on a case-sensitive
+                    # filesystem but share one casefolded key. Keep the first
+                    # in sorted order and warn instead of silently overwriting.
+                    self.warnings.append(Message("library.local_case_collision",
+                                                 kept=self.mods[key]["path"], skipped=str(folder)))
+                    continue
                 try:
                     self.read(folder, key, local, rows.get(key, ("", 0)), stamps.get(key, 0),
                               not local and (key in subscriptions if subscriptions is not None
@@ -264,7 +356,9 @@ class Library:
         for mod in self.mods.values():
             for pack, ids in mod["hooks"].items():
                 wanted[pack].update(ids)
-        for path in (game / "Content").rglob("*.rpk"):
+        for path in suffix_paths(game / "Content", ".rpk", recursive=True):
+            if cancel:
+                cancel()
             name = path.name.upper()
             if name in wanted:
                 self.names.setdefault(name, {})
@@ -280,7 +374,7 @@ class Library:
             self.warnings.append(Message("library.unverified"))
 
     def read(self, folder, key, local, record, stamp, sub):
-        acps = list(folder.glob("*.acp"))
+        acps = suffix_paths(folder, ".acp")
         if not acps and local:
             return
         try:
@@ -307,7 +401,13 @@ class Library:
             updated = int(max((p.stat().st_mtime for p in folder.rglob("*") if p.is_file()
                                and not p.suffix.startswith(".~")), default=0))
         for root in [folder / ".metadata", folder]:
-            for thumb in root.glob("thumbnail.*"):
+            try:
+                candidates = sorted(root.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+            except OSError:
+                candidates = []
+            for thumb in candidates:
+                if not thumb.name.casefold().startswith("thumbnail."):
+                    continue
                 if (thumb.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and
                         thumb.resolve().is_relative_to(folder.resolve()) and thumb.is_file()):
                     self.thumbs[key] = thumb

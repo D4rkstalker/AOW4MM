@@ -1,6 +1,8 @@
 """Native playlist editor. All changes to the game go through Manager."""
 from collections import Counter, defaultdict
+from copy import deepcopy
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QDate, QLocale, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
@@ -10,19 +12,26 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDateEdit, QDialog,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from i18n import tr
-from manager import (ROOT, EnableRequired, conflicts, matches_update_filter, save,
+from manager import (ROOT, EnableRequired, RefreshCancelled, conflicts, matches_update_filter, save,
                      test_statuses, trial_order, trial_parts)
-from library import Library
+from library import Library, suffix_paths
 from folders import FolderDialog
 from playsets import Diverged
 from playlist_dialog import PlaylistDialog
 import steam
+import ui_support
 from widgets import (TEST_COLORS, TEST_LABELS, LanguagePicker, ModGrid, ModList,
                      button, combo, label, line, stamp, theme, thumbnail)
 
 
 class Refresh(QThread):
-    """Keep Steam requests and filesystem scans off the event loop."""
+    """Keep Steam requests and filesystem scans off the event loop.
+
+    Inputs are snapshotted on the UI thread; the result is installed by
+    Window.refreshed() on the UI thread. Cancellation is cooperative: the
+    scan, sync and clone loops check the manager's cancel flag between
+    units of work, so a request already in flight finishes first.
+    """
     ready = Signal(object)
 
     def __init__(self, manager, op, clone=None):
@@ -31,16 +40,21 @@ class Refresh(QThread):
         self.op = op
         self.clone = clone
         self.destination = None
+        self.paths = manager.paths
+        self.ids = list(manager.lib.mods)
+        self.cache = deepcopy(manager.cache)
 
     def run(self):
+        cancel = self.manager.check_refresh_cancel
         try:
             if self.op == "clone":
-                result, self.destination = self.manager.clone_workshop(*self.clone)
+                result, self.destination = self.manager.clone_workshop(*self.clone, cancel=cancel)
             elif self.op == "sync":
-                result = steam.refresh(self.manager.lib.mods, self.manager.cache)
+                result = steam.refresh(self.ids, self.cache, cancel=cancel)
+                cancel()
                 save(self.manager.cachefile, result)
             else:
-                result = Library(*self.manager.paths)
+                result = Library(*self.paths, cancel=cancel)
         except Exception as exc:
             result = exc
         self.ready.emit(result)
@@ -75,6 +89,7 @@ class Window(QMainWindow):
         self.manager = manager
         self.prefs = manager.prefs
         self.worker = None
+        self._close_pending = False
         self.pending_sync = False
         self.colors = theme(self.prefs["dark"])
         self.captions = []
@@ -119,14 +134,21 @@ class Window(QMainWindow):
         self.continue_game = self.caption(QCheckBox(), "launch.continue_save", "launch.continue_tip")
         self.continue_game.toggled.connect(self.launch_label)
         self.launch = button("", lambda: self.act("launch"), "launch")
+        self.backend = self.picker(["launch.backend.proton", "launch.backend.umu",
+                                    "launch.backend.applaunch"])
+        self.backend.setCurrentIndex(
+            ("proton", "umu", "applaunch").index(self.prefs["launch_backend"]))
+        self.backend.currentIndexChanged.connect(self.change_backend)
+        self.backend.setVisible(sys.platform.startswith("linux"))
         line(main, self.caption(label("", "muted"), "playlist.label"), self.playlist, self.manage, self.new,
-             None, self.test_button, self.continue_game, self.launch)
+             None, self.test_button, self.continue_game, self.backend, self.launch)
         self.trial = QFrame()
         self.trial.setObjectName("panel")
         trial = QVBoxLayout(self.trial)
         self.question = label("")
         self.question.setWordWrap(True)
         actions = [("pass", "test.worked"), ("fail", "test.failed"), ("trial", "test.retry"),
+                   ("restore_now", "test.restore_now"),
                    ("pause", "test.pause"), ("resume", "test.resume"), ("stop", "test.stop")]
         self.trial_actions = {op: self.caption(button("", lambda op=op: self.act(op)), key)
                               for op, key in actions}
@@ -152,7 +174,9 @@ class Window(QMainWindow):
         self.status = label(tr("status.local"),"muted")
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.patch_link = button("",self.patch_history,"ghost")
-        line(main, self.patch_link, (self.status,1))
+        self.cancel_button = self.caption(button("", self.cancel_worker, "ghost"), "common.cancel")
+        self.cancel_button.setVisible(False)
+        line(main, self.patch_link, (self.status,1), self.cancel_button)
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.translate_controls()
         self.render()
@@ -207,6 +231,15 @@ class Window(QMainWindow):
         self.translate_controls()
         self.render()
 
+    def change_backend(self):
+        backend = ("proton", "umu", "applaunch")[self.backend.currentIndex()]
+        try:
+            self.manager.settings(launch_backend=backend)
+        except (ValueError, OSError) as exc:
+            self.error(exc)
+            return
+        self.prefs = self.manager.prefs
+
     def launch_label(self):
         text = tr("launch.continue") if self.continue_game.isChecked() else tr("launch.game")
         self.launch.setText(tr("launch.running") if self.data["busy"] else text)
@@ -239,7 +272,7 @@ class Window(QMainWindow):
         layout.addWidget(self.grid, 1)
 
     def grid_choose(self, key, include):
-        if self.test and self.test.get("paused"):
+        if self.worker or (self.test and self.test.get("paused")):
             return
         if include and key in self.absent:
             self.grid_hint.setText(tr("grid.missing"))
@@ -287,11 +320,11 @@ class Window(QMainWindow):
             count += tr("test.required", count=len(required))
         self.grid_count.setText(count)
         paused = t.get("paused")
-        self.grid.setEnabled(not paused)
-        self.grid_enabled.setEnabled(not paused and bool(self.data["enabled"]))
-        self.grid_reset.setEnabled(not paused and self.draft is not None)
-        self.grid_clear.setEnabled(not paused and bool(roots))
-        self.grid_launch.setEnabled(bool(self.draft) and not (paused or t.get("launched") or
+        self.grid.setEnabled(not paused and not self.worker)
+        self.grid_enabled.setEnabled(not paused and not self.worker and bool(self.data["enabled"]))
+        self.grid_reset.setEnabled(not paused and not self.worker and self.draft is not None)
+        self.grid_clear.setEnabled(not paused and not self.worker and bool(roots))
+        self.grid_launch.setEnabled(bool(self.draft) and not (self.worker or paused or t.get("launched") or
                                     self.data["busy"] or problem or roots.intersection(self.absent)))
         if paused:
             hint = tr("grid.paused")
@@ -397,11 +430,16 @@ class Window(QMainWindow):
         self.overlaps.setToolTip(tr("conflicts.tip"))
         self.missing.setVisible(bool(self.absent))
         self.missing.setText(tr("playlist.missing", count=len(self.absent)))
-        self.clear.setEnabled(bool(self.ids) and not self.test)
+        refreshing = bool(self.worker)
+        self.clear.setEnabled(bool(self.ids) and not self.test and not refreshing)
         for w in [self.playlist,self.manage,self.new]:
-            w.setEnabled(not self.test)
+            w.setEnabled(not self.test and not refreshing)
+        for w in [self.sync,self.scan,self.language,self.dark,self.continue_game]:
+            w.setEnabled(not refreshing)
+        self.cancel_button.setVisible(refreshing)
+        self.cancel_button.setEnabled(refreshing and not self.manager.refresh_cancelled())
         self.launch_label()
-        can_launch = not (d["busy"] or set(self.absent)-self.off or (self.test and not self.test.get("paused")))
+        can_launch = not (refreshing or d["busy"] or set(self.absent)-self.off or (self.test and not self.test.get("paused")))
         self.launch.setEnabled(can_launch)
         self.launch.setToolTip(tr("launch.missing_tip") if set(self.absent)-self.off else tr("launch.tip"))
         self.test_button.setEnabled(can_launch and not self.test and bool(d["enabled"]))
@@ -594,6 +632,12 @@ class Window(QMainWindow):
             self.render()
 
     def act(self,op,**args):
+        if self.worker:
+            self.error(tr("app.wait_refresh"))
+            return
+        if op == "restore_now" and not self.confirm(
+                tr("test.restore_now"), tr("test.restore_now_confirm")):
+            return
         if op in ("pass","fail") and (self.tabs.currentIndex()==1 or self.draft is not None):
             args["review"] = True
         if self.continue_game.isChecked():
@@ -627,23 +671,29 @@ class Window(QMainWindow):
             self.note(tr("status.disabled", names=self.names(disabled)))
 
     def refresh(self,op,clone=None):
-        if self.worker:
+        if self.worker or not self.manager.begin_refresh():
             return
-        self.sync.setEnabled(False)
-        self.scan.setEnabled(False)
         self.worker = Refresh(self.manager,op,clone)
         self.worker.ready.connect(self.refreshed)
+        self.render()
         self.worker.start()
-        self.note()
+
+    def cancel_worker(self):
+        if self.worker and self.manager.request_refresh_cancel():
+            self.cancel_button.setEnabled(False)
+            self.status.setText(tr("status.cancelling"))
 
     def refreshed(self,result):
         self.worker.wait()
         destination = self.worker.destination
         self.worker.deleteLater()
         self.worker = None
-        self.sync.setEnabled(True)
-        self.scan.setEnabled(True)
-        if isinstance(result,Exception):
+        # Install the result atomically on the UI thread, then reopen the gate.
+        self.manager.end_refresh()
+        cancelled = isinstance(result,RefreshCancelled)
+        if cancelled:
+            pass
+        elif isinstance(result,Exception):
             self.error(result)
         elif isinstance(result,Library):
             self.manager.lib = result
@@ -652,10 +702,15 @@ class Window(QMainWindow):
         else:
             self.manager.cache = result
         self.render()
+        if cancelled:
+            self.note(tr("app.refresh_cancelled"))
         if destination:
             self.note(tr("clone.done", path=destination))
             QMessageBox.information(self, tr("clone.title"),
                                     tr("clone.success", path=destination))
+        if self._close_pending:
+            self._close_pending = False
+            self.close()
 
     def tick(self):
         try:
@@ -666,10 +721,17 @@ class Window(QMainWindow):
             self.status.setText(str(exc))
 
     def closeEvent(self,event):
-        if self.worker or self.manager.session.busy():
+        if self.worker:
+            # Cancel cooperatively and close once the worker reports back,
+            # instead of trapping the user until a long scan/sync finishes.
             event.ignore()
-            self.error(tr("app.wait_refresh") if self.worker else
-                       tr("app.exit_game"))
+            self._close_pending = True
+            self.cancel_worker()
+            self.status.setText(tr("status.cancelling"))
+            return
+        if self.manager.session.busy():
+            event.ignore()
+            self.error(tr("app.exit_game"))
             return
         super().closeEvent(event)
 
@@ -694,6 +756,9 @@ class Window(QMainWindow):
             self.act(op,name=name,source=source)
 
     def manage_menu(self):
+        if self.worker:
+            self.error(tr("app.wait_refresh"))
+            return
         menu = QMenu(self)
         menu.addAction(tr("playlist.sync_menu")).triggered.connect(lambda: self.check_playlists(manual=True))
         for key, op in [("playlist.rename_menu", "rename"), ("playlist.duplicate_menu", "copy"),
@@ -729,10 +794,10 @@ class Window(QMainWindow):
         if op=="folder":
             try:
                 self.manager.open_folder(key)
-            except (OSError,ValueError) as exc:
+            except (OSError,ValueError,AttributeError) as exc:
                 self.error(exc)
         elif op=="clone":
-            files = sorted(p.name for p in Path(self.mod(key)["path"]).glob("*.acp") if p.is_file())
+            files = sorted(p.name for p in suffix_paths(Path(self.mod(key)["path"]), ".acp") if p.is_file())
             if not files:
                 self.error(tr("clone.no_acp"))
                 return
@@ -745,10 +810,15 @@ class Window(QMainWindow):
         elif op=="details":
             self.details(key)
         elif op=="workshop":
-            if not QDesktopServices.openUrl(QUrl(f"steam://url/CommunityFilePage/{key}")):
+            # steam:// needs a registered handler; fall back to https so
+            # the item still opens in the browser on Linux.
+            if not any(QDesktopServices.openUrl(QUrl(url))
+                       for url in ui_support.workshop_urls(key)):
                 self.error(tr("steam.open_failed"))
         elif op=="conflicts":
             self.show_conflicts(key)
+        elif self.worker:
+            self.error(tr("app.wait_refresh"))
         elif self.test:
             self.error(tr("test.end_before_edit"))
         elif op=="toggle":
@@ -779,12 +849,12 @@ class Window(QMainWindow):
         if not self.test:
             menu.addSeparator()
             if key in self.positions:
-                add(tr("mod.enable") if key in self.off else tr("mod.disable"),"toggle")
-                add(tr("mod.top"),"top",self.playlist_sort.currentIndex()==0)
-                add(tr("mod.bottom"),"bottom",self.playlist_sort.currentIndex()==0)
-                add(tr("mod.remove"),"remove")
+                add(tr("mod.enable") if key in self.off else tr("mod.disable"),"toggle",not self.worker)
+                add(tr("mod.top"),"top",not self.worker and self.playlist_sort.currentIndex()==0)
+                add(tr("mod.bottom"),"bottom",not self.worker and self.playlist_sort.currentIndex()==0)
+                add(tr("mod.remove"),"remove",not self.worker)
             else:
-                add(tr("mod.add"),"add",not self.mod(key).get("missing"))
+                add(tr("mod.add"),"add",not self.worker and not self.mod(key).get("missing"))
         return menu
 
     def context(self,key,point):
@@ -1008,13 +1078,17 @@ class Window(QMainWindow):
                          required=required, question=question)
         self.question.setText(message)
         visible = {"stop", "resume" if paused else "pause"}
+        if busy and t["launched"]:
+            visible.add("restore_now")
         if not paused and candidates and (self.draft is None or t["launched"]):
             visible.add("trial")
             if t["launched"]:
                 visible.update(("pass", "fail"))
         for op,btn in self.trial_actions.items():
             btn.setVisible(op in visible)
-            btn.setEnabled(not busy)
+            # The escape hatch exists precisely for the busy state, but not
+            # while a refresh worker owns the manager.
+            btn.setEnabled(not self.worker and (not busy or op == "restore_now"))
         self.trial_actions["trial"].setText(tr("test.retry") if t["launched"] else tr("test.launch"))
         self.trial_actions["stop"].setText(tr("test.finish") if result else tr("test.stop"))
 

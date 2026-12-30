@@ -40,7 +40,7 @@ def read_translation(path):
     return valid
 
 
-def languages(root):
+def languages(root, data=None):
     """Discover loose catalogs beside app.py or the portable executable."""
     catalogs = {"en": ENGLISH}
     for path in sorted((root / "locales").glob("*.json")):
@@ -53,7 +53,7 @@ def languages(root):
                 overrides["language.name"] = path.stem
             catalogs[code] = overrides
     # Preserve the original single-file override until a language is explicitly chosen.
-    legacy = read_translation(root / "data/translation.json")
+    legacy = read_translation((data or root / "data") / "translation.json")
     if legacy:
         if legacy.get("language.name") in (None, ENGLISH["language.name"]):
             legacy["language.name"] = ENGLISH["language.custom"]

@@ -6,10 +6,57 @@ import tempfile
 import time
 from uuid import uuid4
 from i18n import tr
+import winepaths
 
 
 class Diverged(ValueError):
     """The user must pick which version to keep before saving."""
+
+
+def _s_workshop_alias(folder, workshop):
+    """Host path for a transient S: workshop path, or None.
+
+    Proton's s: drive maps the game's steamapps dir only while the game
+    runs, so a stored S:\\workshop\\content\\1669000\\<id> dirPath cannot
+    be translated through dosdevices after exit. It is an alias for the
+    same item under the known host workshop directory.
+    """
+    if not workshop or not isinstance(folder, str):
+        return None
+    parts = [part for part in folder.replace("/", "\\").split("\\") if part]
+    if (len(parts) == 5 and parts[0].casefold() == "s:"
+            and [part.casefold() for part in parts[1:4]]
+            == ["workshop", "content", "1669000"]):
+        return Path(workshop) / parts[4]
+    return None
+
+
+def host_path(folder, prefix=None, workshop=None):
+    """Translate a stored dirPath to a host Path, or None if unknown.
+
+    Wine drive paths go through the prefix dosdevices; S: workshop paths
+    resolve through the workshop alias; anything else is taken as a host
+    path unchanged (Windows, or Linux fallback rows written earlier).
+    """
+    if not folder:
+        return None
+    alias = _s_workshop_alias(folder, workshop)
+    if alias is not None:
+        return alias
+    if prefix:
+        try:
+            return winepaths.from_wine(folder, prefix)
+        except ValueError:
+            pass
+    return Path(folder)
+
+
+def canonical_path(folder, prefix=None, workshop=None):
+    """Case/slash/drive-insensitive comparison key for a stored path."""
+    host = host_path(folder, prefix, workshop)
+    if host is None:
+        return ""
+    return str(host).replace("\\", "/").rstrip("/").casefold()
 
 
 def entries(state, name):
@@ -29,8 +76,11 @@ def matches(left, right):
 
 
 class Launcher:
-    def __init__(self, db):
+    def __init__(self, db, prefix=None, workshop=None):
+        self.prefix, self.workshop = prefix, workshop
+        self.translation_fallback = False
         self.rows, self.labels, self.mod_ids, self.playset_ids = {}, {}, {}, {}
+        self.dir_paths = {}
         self.members = {}
         self.state = dict(lists={}, disabled={}, current=None)
         keys = {}
@@ -39,13 +89,16 @@ class Launcher:
             if sid:
                 key = str(sid)
             elif folder:
-                key = "local:" + Path(folder).name.casefold()
+                key = "local:" + winepaths.basename(folder).casefold()
             else:
                 key = "launcher:" + mid
             keys[mid] = key
             if key not in self.mod_ids or status != "unsubscribed":
                 self.mod_ids[key] = mid
                 self.labels[key] = title or key
+                host = host_path(folder, prefix, workshop)
+                if host is not None:
+                    self.dir_paths[key] = host
             if status != "unsubscribed":
                 self.rows[key] = (title, stamp)
 
@@ -79,13 +132,20 @@ class Launcher:
         if not local and not key.isdecimal():
             raise ValueError(tr("sync.unknown_mod", mod=key))
         mid = str(uuid4())
+        dir_path = mod["path"]
+        if self.prefix:
+            try:
+                dir_path = winepaths.to_wine(mod["path"], self.prefix)
+            except ValueError:
+                self.translation_fallback = True
         db.execute("""INSERT INTO mods
                    (id, steamId, name, displayName, dirPath, status, source, timeUpdated, createdDate, isNew)
                    VALUES (?,?,?,?,?,'ready_to_play',?,?,?,0)""",
                    (mid, None if local else key, Path(mod["path"]).name if local else None,
-                    mod["name"], mod["path"], "local" if local else "steam",
+                    mod["name"], dir_path, "local" if local else "steam",
                     mod.get("updated") or None, int(time.time())))
         self.mod_ids[key] = mid
+        self.dir_paths[key] = Path(mod["path"])
         return mid
 
     def apply(self, db, target, mods, rename):
@@ -135,13 +195,13 @@ def connect(path, mode):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=1)
 
 
-def read(path):
+def read(path, prefix=None, workshop=None):
     if not path.is_file():
         return None
     try:
         with closing(connect(path, "ro")) as db:
             db.execute("BEGIN")
-            return Launcher(db)
+            return Launcher(db, prefix, workshop)
     except sqlite3.Error as exc:
         raise ValueError(tr("sync.read_failed", error=exc)) from exc
 
@@ -157,20 +217,20 @@ def backup(path, file):
 
 
 @contextmanager
-def transaction(path, expected, target, mods, rename, backup_file):
+def transaction(path, expected, target, mods, rename, backup_file, prefix=None, workshop=None):
     """Keep the database transaction open until the JSON replacement succeeds."""
     try:
         with closing(connect(path, "rw")) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            live = Launcher(db)
+            live = Launcher(db, prefix, workshop)
             if not matches(live.state, expected):
                 raise Diverged(tr("sync.diverged"))
             if backup_file:
                 backup(path, backup_file)
             if not matches(live.state, target):
                 live.apply(db, target, mods, rename)
-                live = Launcher(db)
+                live = Launcher(db, prefix, workshop)
                 if not matches(live.state, target):
                     raise ValueError(tr("sync.verify_failed"))
             yield live

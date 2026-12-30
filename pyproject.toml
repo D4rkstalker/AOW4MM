@@ -1,0 +1,17 @@
+# uv project definition for running AOW4MM from source on Linux
+# (start-aow4mm.sh option 2). Keep the PySide6 pin in sync with
+# requirements.txt, which the Windows launcher and the stdlib-venv
+# fallback use.
+[project]
+name = "aow4mm"
+version = "0.1.0"
+description = "Age of Wonders 4 Mod Manager"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6-Essentials==6.12.1",
+]
+
+# The app is a flat source tree run as `python app.py`, not an
+# installable package; uv only manages the interpreter and dependencies.
+[tool.uv]
+package = false

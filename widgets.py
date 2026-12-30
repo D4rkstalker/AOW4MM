@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBox
                                QPushButton, QStyle, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem)
 from i18n import LEGACY, languages, select_language, tr
 from manager import ROOT, matches_update_filter
+import ui_support
 
 KEY = Qt.ItemDataRole.UserRole
 LEFT = Qt.AlignLeft | Qt.AlignVCenter
@@ -72,9 +73,10 @@ class LanguagePicker(QComboBox):
     """Refresh on open, including when the locales folder was just created."""
     catalogChanged = Signal()
 
-    def __init__(self, root, code):
+    def __init__(self, root, code, data=None):
         super().__init__()
         self.root = root
+        self.data = data
         self.setObjectName("language")
         self.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.setMinimumWidth(104)
@@ -88,7 +90,7 @@ class LanguagePicker(QComboBox):
         QApplication.setApplicationName(tr("app.name"))
 
     def refresh(self, code):
-        self.catalogs = languages(self.root)
+        self.catalogs = languages(self.root, self.data)
         with QSignalBlocker(self):
             self.clear()
             for identifier, catalog in self.catalogs.items():
@@ -134,19 +136,21 @@ def theme(dark):
                             Mid=muted, Dark=border, Link=accent).items():
         palette.setColor(getattr(QPalette.ColorRole, role), QColor(value))
     app.setPalette(palette)
-    assets = (ROOT / "ui").as_posix()
+    sans, serif = ui_support.font_stack("sans"), ui_support.font_stack("serif")
+    down = ui_support.stylesheet_url(ROOT / "ui/down.svg")
+    checked = ui_support.stylesheet_url(ROOT / "ui/checked.svg")
     app.setStyleSheet(f"""
-    QWidget {{font: 13px 'Segoe UI'; color:{text}}}
+    QWidget {{font: 13px {sans}; color:{text}}}
     QMainWindow, QDialog, QMessageBox {{background:{bg}}}
     QFrame#banner {{background:#123b33; border-bottom:2px solid #caa46b}}
-    #brand {{font: 23px Georgia; color:white}}
-    #tag {{font: 600 11px 'Segoe UI';letter-spacing:2px;color:#e9c995}}
+    #brand {{font: 23px {serif}; color:white}}
+    #tag {{font: 600 11px {sans};letter-spacing:2px;color:#e9c995}}
     #panel {{background:{paper};border:1px solid {border};border-radius:11px}}
     QTabWidget::pane {{border:0;padding-top:6px}}
     QTabBar::tab {{padding:7px 18px;color:{muted};font-weight:600;border-bottom:2px solid {border}}}
     QTabBar::tab:selected {{color:{accent};border-bottom:2px solid {accent}}}
     QTabBar::tab:hover {{background:{hover}}}
-    QLabel#title {{font: 21px Georgia}}
+    QLabel#title {{font: 21px {serif}}}
     QLabel#muted {{color:{muted};font-size:12px}}
     QLabel#count {{color:{accent};background:{soft};border-radius:6px;font-weight:600;padding:3px 8px}}
     QPushButton,QComboBox,QLineEdit,QSpinBox,QDateEdit {{
@@ -154,8 +158,8 @@ def theme(dark):
         min-height:22px;padding:5px 10px}}
     QComboBox,QSpinBox,QDateEdit {{padding-right:18px}}
     QComboBox::drop-down {{width:24px;border:none}}
-    QComboBox::down-arrow {{image:url("{assets}/down.svg");width:12px;height:12px}}
-    QComboBox#playlist {{font:600 16px 'Segoe UI';min-height:26px}}
+    QComboBox::down-arrow {{image:url("{down}");width:12px;height:12px}}
+    QComboBox#playlist {{font:600 16px {sans};min-height:26px}}
     QPushButton {{font-weight:600}}
     QPushButton:hover,QComboBox:hover,QPushButton:checked {{background:{soft};color:{accent}}}
     QLineEdit:focus,QComboBox:focus,QPushButton:focus,QSpinBox:focus,QDateEdit:focus {{border-color:{accent}}}
@@ -174,7 +178,7 @@ def theme(dark):
     QTreeWidget::item:selected,QListView::item:selected {{background:{soft};color:{accent}}}
     QCheckBox {{spacing:6px}}
     QCheckBox::indicator {{width:14px;height:14px;border:1px solid {muted};border-radius:3px;background:{paper}}}
-    QCheckBox::indicator:checked {{background:#207557;border-color:#207557;image:url("{assets}/checked.svg")}}
+    QCheckBox::indicator:checked {{background:#207557;border-color:#207557;image:url("{checked}")}}
     QMenu {{background:{paper};padding:5px;border:1px solid {border}}}
     QMenu::item {{padding:7px 24px 7px 12px;border-radius:4px}}
     QMenu::item:selected {{background:{soft};color:{accent}}}
@@ -242,7 +246,11 @@ class Tiles(QStyledItemDelegate):
             tag = tr("grid.badge_missing", position=tag)
         elif off:
             tag = tr("grid.badge_off", position=tag)
-        painter.setFont(QFont("Segoe UI", 8, QFont.DemiBold))
+        badge_font = QFont()
+        badge_font.setFamilies(ui_support.font_families("sans"))
+        badge_font.setPointSize(8)
+        badge_font.setWeight(QFont.DemiBold)
+        painter.setFont(badge_font)
         badge = QRect(tile.x()+5, tile.bottom()-21, painter.fontMetrics().horizontalAdvance(tag)+10, 17)
         painter.fillRect(badge, QColor(12, 24, 27, 210))
         painter.setPen(Qt.white)
@@ -330,7 +338,8 @@ class Rows(QStyledItemDelegate):
             painter.fillRect(rect.x(), y, 3, rect.height(), accent)
 
         def text(box, value, color, size=12, bold=False, align=LEFT):
-            font = QFont("Segoe UI")
+            font = QFont()
+            font.setFamilies(ui_support.font_families("sans"))
             font.setPixelSize(size)
             if bold:
                 font.setWeight(QFont.DemiBold)
