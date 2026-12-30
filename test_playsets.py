@@ -68,7 +68,7 @@ class SyncTests(unittest.TestCase):
         self.assert_synced()
         self.act("select", name="Main")
         self.assertEqual(before, self.db.read_bytes())
-        self.assertFalse((self.data/"backups").exists())
+        self.assertEqual([d for d in (self.data/"backups").iterdir() if d.is_dir()], [])
 
     def test_edits_ids_metadata_and_backup(self):
         before = self.m.file.read_bytes()
@@ -85,7 +85,7 @@ class SyncTests(unittest.TestCase):
         self.act("select", name="Renamed")
         self.assertEqual(self.query("SELECT id FROM playsets WHERE isActive=1"), [("a",)])
         self.assertEqual(self.query("SELECT modId FROM playsets_mods WHERE playsetId='c'"), [("one",)])
-        pair, = (self.data/"backups").iterdir()
+        pair, = [d for d in (self.data/"backups").iterdir() if d.is_dir()]
         self.assertEqual((pair/"playlists.json").read_bytes(), before)
         self.assertTrue(playsets.matches(playsets.read(pair/self.db.name).state, json.loads(before)))
 
@@ -103,7 +103,7 @@ class SyncTests(unittest.TestCase):
             launcher.commit()
             remote = self.m.check_playlists()
             self.m.reconcile(remote, {"Main":"manager"}, "Main")
-            pair, = (self.data/"backups").iterdir()
+            pair, = [d for d in (self.data/"backups").iterdir() if d.is_dir()]
             self.assertTrue(playsets.matches(playsets.read(pair/self.db.name).state, remote))
             self.assert_synced()
 

@@ -10,12 +10,20 @@ from i18n import tr
 
 API = "https://api.steampowered.com/"
 NEWS = "ISteamNews/GetNewsForApp/v2/?appid=1669000&count=500&maxlength=100&feeds=steam_community_announcements"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class ResponseTooLarge(ValueError):
+    pass
 
 
 def get(path, form=None):
     body = urlencode(form).encode() if form else None
     with urlopen(API + path, body, timeout=15) as response:
-        return json.load(response)
+        payload = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise ResponseTooLarge("Steam response exceeds 16 MiB")
+    return json.loads(payload)
 
 
 def released(title):
@@ -47,44 +55,70 @@ def versioned_updates(patches):
     return sorted(updates, key=lambda update: -update["date"])
 
 
-def refresh(ids, previous):
+def refresh(ids, previous, cancel=None):
+    if cancel:
+        cancel()
     cache = deepcopy(previous)
     items = cache.setdefault("items", {})
     warnings = []
     now = int(time.time())
+    # "checked" means at least one primary response (news with releases, or a
+    # fully processed Workshop batch) succeeded. Profile lookups are auxiliary
+    # and do not count on their own.
+    successful = False
     try:
         news = get(NEWS)["appnews"]["newsitems"]
+        if not isinstance(news, list):
+            raise TypeError("newsitems is not a list")
         releases = {i["gid"]: dict(title=i["title"], date=int(i["date"]))
                     for i in news if released(i["title"])}
         if not releases:
             raise ValueError(tr("steam.no_releases"))
         cache["patches"] = sorted(releases.values(), key=lambda p: -p["date"])
         cache["newsTime"] = now
+        successful = True
     except (OSError, ValueError, KeyError, TypeError) as exc:
         warnings.append(["steam.news_error", {"error": type(exc).__name__}])
-    count = 0
-    ids = [sid for sid in ids if sid.isdecimal()]
+    counted = set()
+    answered = set()
+    ids = list(dict.fromkeys(sid for sid in ids if sid.isdecimal()))
     for i in range(0, len(ids), 50):
+        if cancel:
+            cancel()
         batch = ids[i:i+50]
+        batch_ids = set(batch)
         form = {f"publishedfileids[{n}]": sid for n, sid in enumerate(batch)}
         form["itemcount"] = len(batch)
         try:
             result = get("ISteamRemoteStorage/GetPublishedFileDetails/v1/", form)
-            for r in result["response"]["publishedfiledetails"]:
+            details = result["response"]["publishedfiledetails"]
+            if not isinstance(details, list):
+                raise TypeError("publishedfiledetails is not a list")
+            for r in details:
                 sid = str(r["publishedfileid"])
-                if sid in batch and r["result"] == 1 and int(r["consumer_app_id"]) == 1669000:
+                if sid not in batch_ids:
+                    continue
+                # Any fully returned entry answers that ID, including deleted
+                # or unavailable items and items for another app. Only usable
+                # Age of Wonders 4 details update the cache and count.
+                if r["result"] == 1 and int(r["consumer_app_id"]) == 1669000:
                     items[sid] = dict(title=r["title"], creator=str(r["creator"]),
                                       updated=int(r["time_updated"]), checked=now)
-                    count += 1
+                    counted.add(sid)
+                answered.add(sid)
+            successful = True
         except (OSError, ValueError, KeyError, TypeError) as exc:
             warnings.append(["steam.workshop_error", {"error": type(exc).__name__}])
             break
-    if count < len(ids):
+    count = len(counted)
+    if len(answered) < len(ids):
         warnings.append(["steam.partial", {"count": count, "total": len(ids)}])
     key = os.getenv("STEAM_WEB_API_KEY")
     if key:
         creators = sorted({items[sid]["creator"] for sid in ids if sid in items})
         for i in range(0, len(creators), 100):
+            if cancel:
+                cancel()
             params = urlencode(dict(key=key, steamids=",".join(creators[i:i+100])))
             try:
                 result = get("ISteamUser/GetPlayerSummaries/v2/?" + params)
@@ -93,16 +127,29 @@ def refresh(ids, previous):
             except (OSError, ValueError, KeyError, TypeError):
                 warnings.append(["steam.profile_error", {}])
                 break
+    if cancel:
+        cancel()
     cache["warnings"] = warnings
-    cache["checked"] = now
+    if successful:
+        cache["checked"] = now
     cache["count"] = count
     return cache
 
 
 def warning_messages(cache):
-    # Older caches stored English strings. A sync replaces them with keyed messages.
-    return [item if isinstance(item, str) else tr(item[0], **item[1])
-            for item in cache.get("warnings", [])]
+    # Older caches stored English strings. A sync replaces them with keyed
+    # messages. Validation whitelists keyed warnings on load; this stays
+    # defensive so a malformed in-memory cache can never crash the view.
+    messages = []
+    for item in cache.get("warnings", []):
+        if isinstance(item, str):
+            messages.append(item)
+            continue
+        try:
+            messages.append(tr(item[0], **item[1]))
+        except (KeyError, TypeError, IndexError, ValueError):
+            continue
+    return messages
 
 
 def check_hooks(mod, rpk_times):

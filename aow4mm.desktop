@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Age of Wonders 4 Mod Manager
+Comment=Playlist, compatibility, and binary-test manager for Age of Wonders 4 mods
+Exec=start-aow4mm.sh
+Icon=aow4mm
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=aow4mm
