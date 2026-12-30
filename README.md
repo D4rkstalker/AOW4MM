@@ -45,9 +45,17 @@ Extract **AOW4MM-Windows-x64.zip** into a writable folder and run **AOW4MM.exe**
 
 ## Running from source
 
-Double-click **Start AOW4MM.cmd** for the native Windows application. The launcher uses PySide6 Essentials in a private `.venv` and installs it from PyPI if missing. The main window runs without a browser or local server. Right-click a Workshop mod and choose **Open in Steam Workshop** to open the item in the Steam desktop client. The mod details button uses the same link.
+Double-click **Start AOW4MM.cmd** for the native Windows application. The launcher uses PySide6 Essentials in a private `.venv`, installing it from PyPI if missing and updating it whenever the pinned version in `requirements.txt` changes. The main window runs without a browser or local server. Right-click a Workshop mod and choose **Open in Steam Workshop** to open the item in the Steam desktop client. The mod details button uses the same link.
 
 If the previous browser version is still running, close its console before editing playlists here. Both versions use the same playlist file.
+
+### Linux
+
+Run **./start-aow4mm.sh** from the source folder. It picks the first working option: system Python with a distro PySide6 matching the pinned version (Arch/CachyOS: `pacman -S pyside6`, nothing is installed), then a [uv](https://docs.astral.sh/uv/)-managed project venv from `pyproject.toml`, then a private `.venv` with the pinned PySide6 installed inside it. pip is never run against the system Python.
+
+For a desktop launcher, symlink the script into `~/.local/bin/`, copy `ui/crest.svg` to `~/.local/share/icons/hicolor/scalable/apps/aow4mm.svg`, and copy `aow4mm.desktop` to `~/.local/share/applications/`.
+
+Age of Wonders 4 has no native Linux build; on Linux it runs through Steam Proton. The manager itself runs natively: it discovers the Steam library and the game's Proton prefix, reads and writes the prefix `Documents` folder, and launches `AOW4.exe` directly through the Proton build Steam assigned to the game (umu-launcher and `steam -applaunch` are selectable fallback backends in Settings). An AppImage can be built from source with `python3 build_appimage.py`; it keeps its data under `$XDG_DATA_HOME/aow4mm`. Design notes and the port plan are in [`docs/linux-port.md`](docs/linux-port.md).
 
 ## Custom translations
 
